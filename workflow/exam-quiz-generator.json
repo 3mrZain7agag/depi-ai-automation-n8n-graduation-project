@@ -1,0 +1,2004 @@
+{
+  "name": "Exam & Quiz Generator",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "\n// Validates the form response, builds the run config, and prepares ONE Gemini request per PDF.\nconst f = $('Parse Form Response').first().json;\nconst items = $input.all();\nconst get = (k, d = '') => (f[k] === undefined || f[k] === null || f[k] === '') ? d : f[k];\n\nconst email = String(get('Lecturer Email')).trim();\nif (!email) throw new Error('Lecturer email is required');\n\nconst own = f['Ownership Confirmation'];\nif (!(Array.isArray(own) ? own.length > 0 : !!own)) throw new Error('Ownership confirmation is required (questions are generated only from the lecturer\\'s own material).');\n\nconst n = parseInt(get('Number of Questions', 20), 10);\nif (!Number.isInteger(n) || n < 1 || n > 50) throw new Error('Number of Questions must be between 1 and 50');\n\nlet easy = get('Easy %', ''), medium = get('Medium %', ''), hard = get('Hard %', '');\n// Preferred input: ONE dropdown, e.g. \"Easy 50% / Medium 30% / Hard 20%\" (every option sums to 100, so the form cannot be submitted with a wrong mix)\nconst mixText = String(get('Difficulty Mix', ''));\nif (mixText) {\n  const pct = w => { const m = mixText.match(new RegExp(w + '\\\\D{0,12}(\\\\d+)', 'i')); return m ? +m[1] : 0; };\n  easy = pct('easy'); medium = pct('medium'); hard = pct('hard');\n}\nif (easy === '' && medium === '' && hard === '') { easy = 30; medium = 50; hard = 20; }\neasy = Number(easy || 0); medium = Number(medium || 0); hard = Number(hard || 0);\nif (Math.round(easy + medium + hard) !== 100) throw new Error(`Difficulty mix must total 100% (got ${easy + medium + hard}%)`);\n\nconst typeMap = { 'multiple choice': 'mcq', 'true/false': 'true_false', 'multiple select': 'multi_select', 'short answer': 'short_answer' };\nlet types = get('Question Types', ['Multiple choice']);\nif (!Array.isArray(types)) types = [types];\ntypes = types.map(t => typeMap[String(t).trim().toLowerCase()] || t).filter(Boolean);\nif (!types.length) types = ['mcq'];\n\nconst course = String(get('Course Name', '')).trim();\nconst exam = String(get('Exam Title', '')).trim();\nconst lectureName = [course, exam].filter(Boolean).join(' - ') || 'Exam';\nconst duration = parseInt(get('Exam Duration', 0), 10) || 0;\nif (duration < 1) throw new Error('Exam Duration (minutes) is required - the closing time = start time + duration.');\n\n// ---- Exam window: opens at start, closes at start + duration (Cairo time) ----\nconst TZ = 'Africa/Cairo';\nconst DATE_ORDER = 'MDY';   // how your Responses sheet writes dates, e.g. 12/6/2026 = Dec 6. Use 'DMY' if your sheet shows 6/12/2026 for Dec 6.\nconst parseStart = (raw) => {\n  const s = String(raw).trim();\n  if (!s) return null;\n  let dt = DateTime.fromISO(s, { zone: TZ });\n  if (dt.isValid) return dt;\n  dt = DateTime.fromSQL(s, { zone: TZ });\n  if (dt.isValid) return dt;\n  const m = s.match(/^(\\d{1,4})[\\/.-](\\d{1,2})[\\/.-](\\d{1,4})[ ,T]+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\s*([AaPp][Mm])?/);\n  if (!m) return null;\n  let [, a, b, y, hh, mi, , ap] = m;\n  a = +a; b = +b; y = +y; hh = +hh; mi = +mi;\n  let day, month;\n  if (a > 31) { y = a; month = b; day = +m[3]; }          // YYYY-MM-DD\n  else if (a > 12) { day = a; month = b; }                   // 25/12/2026\n  else if (b > 12) { month = a; day = b; }                   // 12/25/2026\n  else if (DATE_ORDER === 'DMY') { day = a; month = b; }\n  else { month = a; day = b; }\n  if (ap) { ap = ap.toLowerCase(); if (ap === 'pm' && hh < 12) hh += 12; if (ap === 'am' && hh === 12) hh = 0; }\n  dt = DateTime.fromObject({ year: y, month, day, hour: hh, minute: mi }, { zone: TZ });\n  return dt.isValid ? dt : null;\n};\nconst startRaw = get('Exam Start', '');\nconst startDt = parseStart(startRaw);\nif (!startDt) throw new Error(`Exam start date & time is missing or unreadable: \"${startRaw}\"`);\nconst endDt = startDt.plus({ minutes: duration });\nconst fmt = dt => dt.setLocale('en').toFormat('ccc d LLL yyyy, h:mm a');\n\nconst stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);\nconst config = {\n  run_id: `RUN-${stamp}-${Math.random().toString(36).slice(2, 6)}`,\n  lecturer_email: email,\n  lecturer_name: String(get('Lecturer Name', '')).trim(),\n  course_name: course,\n  exam_title: exam,\n  exam_duration_min: duration,\n  exam_start_iso: startDt.toUTC().toISO(),\n  exam_end_iso: endDt.toUTC().toISO(),\n  exam_start_label: fmt(startDt),\n  exam_end_label: fmt(endDt),\n  lecture_name: lectureName,\n  n, mix: { easy, medium, hard }, types,\n  max_attempts: 3,\n  submitted_at: new Date().toISOString()\n};\n\nconst PROMPT = 'Transcribe this PDF in full, page by page. Begin each page with a line exactly like [[PAGE 1]], [[PAGE 2]], ... using the physical page number (first page of the PDF = 1). Keep the original language of the text. Write formulas as plain text/LaTeX, tables as simple text rows, and describe each figure or diagram in one line as [FIGURE: ...]. If a page is a scanned image, read it (OCR). Output ONLY the transcription: no comments, no summaries, no markdown fences.';\n\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const bin = items[i].binary || {};\n  const key = Object.keys(bin)[0];\n  if (!key) continue;\n  const b = bin[key];\n  const name = b.fileName || `lecture_${i + 1}.pdf`;\n  if (!((b.mimeType || '').includes('pdf') || name.toLowerCase().endsWith('.pdf'))) continue;\n  const buf = await this.helpers.getBinaryDataBuffer(i, key);\n  out.push({ json: {\n    ...config,\n    file_name: name,\n    body: {\n      contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'application/pdf', data: buf.toString('base64') } }, { text: PROMPT }] }],\n      generationConfig: { temperature: 1, maxOutputTokens: 65000 }\n    }\n  }});\n}\nif (!out.length) throw new Error('Please upload at least one PDF');\nreturn out;\n"
+      },
+      "id": "ce314d6f-45b4-4f04-89a7-e5c2ba4d8079",
+      "name": "Normalize & Split PDFs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "21af7ad7-c18c-4f51-a6a5-7bbe0406d899",
+      "name": "Gemini - Transcribe PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        464,
+        976
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 8000
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 1) Parse page-tagged transcription into chunks  2) Build the question plan (difficulty x type x source pages)  3) Emit batches of 5\nconst cfg = $('Normalize & Split PDFs').first().json;\nconst files = $('Normalize & Split PDFs').all();\n\nconst chunks = [];\nconst skipped = [];\n$input.all().forEach((it, i) => {\n  const fileName = files[i].json.file_name;\n  const text = (it.json?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');\n  if (!text) {   // e.g. finishReason RECITATION: Gemini discarded the whole transcription of this file\n    skipped.push({ file: fileName, reason: it.json?.candidates?.[0]?.finishReason || 'EMPTY' });\n    return;\n  }\n  const re = /\\[\\[PAGE\\s+(\\d+)\\]\\]/g;\n  const marks = []; let m;\n  while ((m = re.exec(text))) marks.push({ page: +m[1], start: m.index, end: re.lastIndex });\n  if (!marks.length) { skipped.push({ file: fileName, reason: 'NO_PAGE_MARKERS' }); return; }\n  marks.forEach((mk, j) => {\n    const body = text.slice(mk.end, j + 1 < marks.length ? marks[j + 1].start : text.length).trim();\n    chunks.push({ file: fileName, page: mk.page, text: body });\n  });\n});\n\nconst isFiller = t => /\\b(contents|outline|agenda|references|thank you|any questions)\\b/i.test(t.slice(0, 200)) && t.length < 900;\nif (!chunks.length) throw new Error('Gemini could not transcribe any of the PDFs: ' + JSON.stringify(skipped));\nconst eligible = chunks.filter(c => c.text.length >= 200 && !isFiller(c.text));\nif (!eligible.length) throw new Error('The PDFs contain too little readable text to generate questions.');\n\n// difficulty counts (largest remainder), interleaved so hard/easy are spread across the quiz\nconst N = cfg.n;\nconst entries = Object.entries(cfg.mix).map(([d, p]) => ({ d, exact: N * p / 100 }));\nentries.forEach(e => { e.c = Math.floor(e.exact); });\nlet left = N - entries.reduce((s, e) => s + e.c, 0);\nentries.sort((a, b) => (b.exact - b.c) - (a.exact - a.c));\nfor (let i = 0; i < left; i++) entries[i].c++;\nconst seq = [];\nentries.forEach(e => { for (let k = 0; k < e.c; k++) seq.push({ d: e.d, key: (k + 0.5) / e.c }); });\nseq.sort((a, b) => a.key - b.key || a.d.localeCompare(b.d));\n\n// each question gets a target page (spread evenly over the material) + the next page for context\nconst specs = seq.map((s, i) => {\n  const idx = Math.min(eligible.length - 1, Math.floor((i + 0.5) * eligible.length / N));\n  const base = eligible[idx];\n  const pages = [base];\n  const next = chunks.find(c => c.file === base.file && c.page === base.page + 1);\n  if (next && next.text.length >= 100) pages.push(next);\n  return { q_id: 'Q' + String(i + 1).padStart(2, '0'), type: cfg.types[i % cfg.types.length], difficulty: s.d, pages };\n});\n\nconst out = [];\nfor (let i = 0; i < specs.length; i += 5) {\n  out.push({ json: { run_id: cfg.run_id, max_attempts: cfg.max_attempts, skipped_files: skipped, batch_id: 'B' + (i / 5 + 1), specs: specs.slice(i, i + 5) } });\n}\nreturn out;\n"
+      },
+      "id": "d124d83c-d973-4e1c-a3b4-6a8e8c46ebf8",
+      "name": "Build Chunks & Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        688,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "c8aecf12-6db0-40b3-b3aa-9c1ee525d15e",
+      "name": "Loop Over Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        912,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "\n// Builds the Writer prompt for the questions still pending (first pass = all, rewrite pass = only the rejected ones + feedback)\nconst j = $input.item.json;\nconst attempt = (j.attempt || 0) + 1;\nconst specs = j.specs;\nconst accepted = j.accepted || [];\nconst pendingIds = j.pending_ids || specs.map(s => s.q_id);\nconst feedback = j.feedback || {};\nconst pend = specs.filter(s => pendingIds.includes(s.q_id));\n\nlet prompt = `Write exactly ${pend.length} question(s): one per SPEC below. Use ONLY the SOURCE TEXT of that spec. Return the q_id exactly as given.\\n\\n`;\nfor (const s of pend) {\n  prompt += `=== SPEC ${s.q_id} | type: ${s.type} | difficulty: ${s.difficulty} ===\\nSOURCE TEXT:\\n`;\n  for (const p of s.pages) prompt += `--- FILE: ${p.file} | PAGE ${p.page} ---\\n${p.text}\\n`;\n  if (feedback[s.q_id]) prompt += `\\nYOUR PREVIOUS ATTEMPT WAS REJECTED BY THE REVIEWER. Write a NEW, corrected question that fixes every issue:\\n${feedback[s.q_id]}\\n`;\n  prompt += '\\n';\n}\nreturn { json: { ...j, attempt, accepted, pending_ids: pend.map(s => s.q_id), feedback, writer_prompt: prompt } };\n"
+      },
+      "id": "22ba3982-b3bd-4acc-a55c-ec2ffc38d302",
+      "name": "Compose Writer Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1136,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.writer_prompt }}",
+        "hasOutputParser": true,
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "You are an expert exam Question Writer for university lecturers.\n\nGROUNDING (strict)\n- Use ONLY the SOURCE TEXT given for each spec. Never use outside knowledge, textbooks or the web.\n- If the source text cannot support a good question of the requested type, return status=\"insufficient_source\" for that q_id (still fill all fields with empty values).\n- evidence_quote MUST be a verbatim quote (max 25 words) copied exactly from the source text that proves the correct answer. source_file and source_page must be where the quote appears.\n- Write in the same language as the source text.\n\nDIFFICULTY\n- easy = recall of a definition/fact; medium = understanding or applying a concept; hard = analysis, comparison or multi-step reasoning (still answerable from the text).\n\nTYPE RULES\n- mcq: exactly 4 options, exactly ONE correct (correct_index = [k]). Distractors must be plausible (common misconceptions or related concepts from the text), similar in length and style to the correct option, and clearly wrong according to the source. Never use \"all of the above\" / \"none of the above\". accepted_answers = [].\n- true_false: options = [\"True\",\"False\"], correct_index = [0] or [1]. The statement must be unambiguous and testable from the text. accepted_answers = [].\n- multi_select: 5 options, 2 or 3 correct (correct_index lists them). The question must say \"Select all that apply\". accepted_answers = [].\n- short_answer: options = [], correct_index = [], accepted_answers = 1 to 4 short acceptable answers (a word, number or short phrase).\n\nEXPLANATION\n- Explain why the correct answer is right and, for choice questions, why the main distractors are wrong. Keep it under 80 words.\n\nTOPIC\n- topic = a short label (2-4 words) of the concept tested.\n\nReturn ONLY the structured output."
+        }
+      },
+      "id": "df150e9e-dc48-45df-afbc-1bb4684b5314",
+      "name": "Writer Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        1400,
+        848
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "316f57f4-25ce-4edc-ba62-a0f00caf2a48",
+      "name": "Writer Model (Gemini Flash)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        1368,
+        1080
+      ]
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"q_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"difficulty\":{\"type\":\"string\"},\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"correct_index\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"accepted_answers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"explanation\":{\"type\":\"string\"},\"evidence_quote\":{\"type\":\"string\"},\"source_file\":{\"type\":\"string\"},\"source_page\":{\"type\":\"integer\"}},\"required\":[\"q_id\"]}}},\"required\":[\"questions\"]}"
+      },
+      "id": "667d765c-4ae7-4de7-a107-0ba2789e8bf8",
+      "name": "Writer Output Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        1624,
+        1080
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "\n// Deterministic validation (no AI): schema, option rules, verbatim-evidence check, source-page check, duplicates.\nconst st = $('Compose Writer Input').item.json;\nconst out = $input.item.json.output;\nconst list = Array.isArray(out?.questions) ? out.questions : (Array.isArray(out) ? out : []);\n\nconst norm = s => String(s ?? '').toLowerCase().normalize('NFKC').replace(/[^\\p{L}\\p{N}]+/gu, ' ').trim();\nconst grams = (w, n) => { const g = new Set(); for (let i = 0; i + n <= w.length; i++) g.add(w.slice(i, i + n).join(' ')); return g; };\nconst coverage = (quote, page) => {\n  const q = norm(quote), p = norm(page);\n  if (!q) return 0;\n  if (p.includes(q)) return 1;\n  const qw = q.split(' '), pw = p.split(' ');\n  const n = Math.min(4, qw.length);\n  const qg = grams(qw, n), pg = grams(pw, n);\n  if (!qg.size) return 0;\n  let hit = 0; qg.forEach(x => { if (pg.has(x)) hit++; });\n  return hit / qg.size;\n};\nconst words = s => new Set(norm(s).split(' ').filter(w => w.length > 2));\nconst jaccard = (a, b) => { const A = words(a), B = words(b); let i = 0; A.forEach(x => { if (B.has(x)) i++; }); const u = A.size + B.size - i; return u ? i / u : 0; };\nconst BAD_OPT = /(all|none) of the above|كل ما سبق|جميع ما سبق|لا شيء مما سبق|لا شيء مما ذكر/i;\n\nconst specs = Object.fromEntries(st.specs.map(s => [s.q_id, s]));\nconst candidates = [], det_failed = [];\n\nfor (const id of st.pending_ids) {\n  const spec = specs[id];\n  const q = list.find(x => x && x.q_id === id);\n  if (!q) { det_failed.push({ q_id: id, issues: ['No question was returned for this spec. Return exactly one question for it.'], raw: null }); continue; }\n\n  const issues = [];\n  if (q.status === 'insufficient_source') issues.push('Source text was judged insufficient: pick a different concrete fact or concept on the given pages.');\n  q.type = spec.type; q.difficulty = spec.difficulty;\n  q.options = Array.isArray(q.options) ? q.options.map(String) : [];\n  q.correct_index = Array.isArray(q.correct_index) ? q.correct_index.map(Number) : [];\n  q.accepted_answers = Array.isArray(q.accepted_answers) ? q.accepted_answers.map(String) : [];\n  if (q.type === 'true_false') q.options = ['True', 'False'];\n\n  if (String(q.question || '').trim().length < 10) issues.push('Question text is empty or too short.');\n  if (!String(q.explanation || '').trim()) issues.push('Missing explanation.');\n\n  const norms = q.options.map(norm);\n  if (new Set(norms).size !== norms.length || norms.some(x => !x)) issues.push('Options must be non-empty and unique.');\n  if (q.options.some(o => BAD_OPT.test(o))) issues.push('Do not use \"all/none of the above\" options.');\n  const inRange = q.correct_index.every(i => Number.isInteger(i) && i >= 0 && i < q.options.length);\n\n  if (q.type === 'mcq') {\n    if (q.options.length !== 4) issues.push('MCQ needs exactly 4 options.');\n    if (q.correct_index.length !== 1 || !inRange) issues.push('MCQ needs exactly one valid correct_index.');\n  } else if (q.type === 'true_false') {\n    if (q.correct_index.length !== 1 || !inRange) issues.push('True/False needs exactly one valid correct_index (0 or 1).');\n  } else if (q.type === 'multi_select') {\n    if (q.options.length < 4 || q.options.length > 6) issues.push('Multiple-select needs 4 to 6 options.');\n    if (q.correct_index.length < 2 || q.correct_index.length >= q.options.length || !inRange) issues.push('Multiple-select needs 2+ correct options (but not all).');\n  } else if (q.type === 'short_answer') {\n    q.options = []; q.correct_index = [];\n    if (!q.accepted_answers.length) issues.push('Short answer needs at least one accepted answer.');\n  }\n\n  // verbatim evidence + page check (auto-corrects the page if the quote is on the other context page)\n  const ordered = [...spec.pages].sort((a, b) => (b.page === q.source_page ? 1 : 0) - (a.page === q.source_page ? 1 : 0));\n  let best = null;\n  for (const p of ordered) { const c = coverage(q.evidence_quote, p.text); if (!best || c > best.c) best = { c, p }; }\n  if (String(q.evidence_quote || '').trim().length < 15) issues.push('evidence_quote is missing or too short.');\n  else if (!best || best.c < 0.8) issues.push('evidence_quote is not a verbatim quote from the source pages. Copy an exact sentence from the source text.');\n  else { q.source_page = best.p.page; q.source_file = best.p.file; }\n\n  if ([...st.accepted, ...candidates].some(o => jaccard(o.question, q.question) > 0.7)) issues.push('Too similar to another question in this quiz: test a different fact.');\n\n  if (issues.length) det_failed.push({ q_id: id, issues, raw: q });\n  else candidates.push(q);\n}\n\nlet review_prompt = '';\nif (candidates.length) {\n  review_prompt = `Review ${candidates.length} question(s). Work ONLY from the SOURCE TEXT shown for each.\\n\\n`;\n  for (const q of candidates) {\n    review_prompt += `=== ${q.q_id} | type: ${q.type} | claimed difficulty: ${q.difficulty} ===\\nQUESTION: ${q.question}\\n`;\n    if (q.options.length) review_prompt += 'OPTIONS:\\n' + q.options.map((o, i) => `  [${i}] ${o}`).join('\\n') + '\\n';\n    review_prompt += `CITED EVIDENCE (${q.source_file}, p.${q.source_page}): \"${q.evidence_quote}\"\\nSOURCE TEXT:\\n`;\n    for (const p of specs[q.q_id].pages) review_prompt += `--- ${p.file} | PAGE ${p.page} ---\\n${p.text}\\n`;\n    review_prompt += '\\n';\n  }\n}\nreturn { json: { ...st, candidates, det_failed, review_prompt } };\n"
+      },
+      "id": "9a1b1b6d-fec5-4ea8-a892-510dff8e65ac",
+      "name": "Validate Questions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1824,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "55713053-69ab-4504-b778-822c05518d6e",
+              "leftValue": "={{ $json.candidates.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2cc8cf19-4209-4f70-99c1-b5ebbf69372f",
+      "name": "Any to Review?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2048,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.review_prompt }}",
+        "hasOutputParser": true,
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "You are a strict, independent exam Reviewer. You do NOT know which answer the author intended.\n\nFor EACH question, using ONLY the SOURCE TEXT provided:\n1. SOLVE it yourself first. For choice questions return the index/indices of the option(s) you believe are correct in reviewer_answer_index. For short-answer questions put your answer in reviewer_answer_text (and leave reviewer_answer_index empty).\n2. Check the CITED EVIDENCE: set evidence_supports_answer=true only if that quote, in context, clearly supports the answer you chose.\n3. Fill checks:\n   - single_correct_answer: exactly one option is defensible (or exactly the right set for multi-select)\n   - distractors_plausible: wrong options are believable, not silly or obviously different in style/length\n   - no_ambiguity: the question has one clear reading and cannot be answered differently by a careful student\n   - difficulty_matches: the claimed difficulty is reasonable\n4. verdict = \"fail\" if ANY of these is true: the answer is not supported by the source, more than one option is defensible, the question is ambiguous or trick-worded, distractors are implausible, or the question needs outside knowledge. A difficulty mismatch alone is NOT a failure.\n5. For every failure list concrete issues and give fix_instructions the writer can follow.\n\nBe skeptical. Do not give the benefit of the doubt. Return ONLY the structured output with one review per q_id."
+        }
+      },
+      "id": "a734257e-8588-4f74-abed-2d48956424be",
+      "name": "Reviewer Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        2312,
+        736
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\"type\": \"object\", \"properties\": {\"reviews\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"q_id\": {\"type\": \"string\"}, \"reviewer_answer_index\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"reviewer_answer_text\": {\"type\": \"string\"}, \"evidence_supports_answer\": {\"type\": \"boolean\"}, \"checks\": {\"type\": \"object\", \"properties\": {\"single_correct_answer\": {\"type\": \"boolean\"}, \"distractors_plausible\": {\"type\": \"boolean\"}, \"no_ambiguity\": {\"type\": \"boolean\"}, \"difficulty_matches\": {\"type\": \"boolean\"}}}, \"issues\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"fix_instructions\": {\"type\": \"string\"}, \"verdict\": {\"type\": \"string\", \"enum\": [\"pass\", \"fail\"]}}, \"required\": [\"q_id\", \"reviewer_answer_index\", \"reviewer_answer_text\", \"evidence_supports_answer\", \"checks\", \"issues\", \"fix_instructions\", \"verdict\"]}}}, \"required\": [\"reviews\"]}"
+      },
+      "id": "af633509-6715-4958-9ce6-f6e50ee7d862",
+      "name": "Reviewer Output Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        2536,
+        952
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "\n// Combines deterministic validation + blind-solve comparison + reviewer verdict. Accepts, or sends feedback back to the Writer.\nconst st = $('Validate Questions').item.json;\nconst rv = $input.item.json.output?.reviews ?? [];   // empty when the reviewer was skipped\nconst specs = Object.fromEntries(st.specs.map(s => [s.q_id, s]));\nconst sameSet = (a, b) => { a = [...(a || [])].map(Number).sort(); b = [...(b || [])].map(Number).sort(); return a.length === b.length && a.every((v, i) => v === b[i]); };\n\nconst accepted = [...st.accepted];\nconst feedback = {};\nconst pending = [];\nconst lastTry = {};\n\nfor (const id of st.pending_ids) {\n  const det = st.det_failed.find(d => d.q_id === id);\n  const cand = st.candidates.find(c => c.q_id === id);\n  let issues = [];\n\n  if (det) {\n    issues = det.issues;\n    lastTry[id] = det.raw;\n  } else {\n    lastTry[id] = cand;\n    const r = rv.find(x => x.q_id === id);\n    if (!r) issues.push('Reviewer returned no verdict.');\n    else {\n      if (r.verdict !== 'pass') issues.push(...(r.issues || []), r.fix_instructions || '');\n      if (cand.type !== 'short_answer' && !sameSet(r.reviewer_answer_index, cand.correct_index))\n        issues.push(`An independent solver chose [${(r.reviewer_answer_index || []).join(',')}] but your correct_index was [${cand.correct_index.join(',')}]: the question is ambiguous or the answer is wrong.`);\n      if (r.evidence_supports_answer === false) issues.push('The evidence quote does not clearly support the answer.');\n    }\n    issues = issues.filter(Boolean);\n    if (!issues.length) {\n      accepted.push({ ...cand, review_status: st.attempt > 1 ? 'approved_after_rewrite' : 'approved', attempts: st.attempt, review_notes: '' });\n      continue;\n    }\n  }\n  pending.push(id);\n  const prev = lastTry[id]?.question ? `Previous question: \"${lastTry[id].question}\"\\n` : '';\n  feedback[id] = `${prev}Issues:\\n- ${issues.join('\\n- ')}`;\n}\n\nconst exhausted = pending.length > 0 && st.attempt >= st.max_attempts;\nif (exhausted) {\n  for (const id of pending) {\n    const spec = specs[id];\n    const base = lastTry[id] || { q_id: id, type: spec.type, difficulty: spec.difficulty, topic: '', question: '[NO VALID QUESTION GENERATED]', options: [], correct_index: [], accepted_answers: [], explanation: '', evidence_quote: '', source_file: spec.pages[0].file, source_page: spec.pages[0].page };\n    accepted.push({ ...base, review_status: 'needs_human_review', attempts: st.attempt, review_notes: feedback[id] });\n  }\n}\nconst done = pending.length === 0 || exhausted;\nreturn { json: { ...st, accepted, pending_ids: done ? [] : pending, feedback, done, rejected_events: (st.rejected_events || 0) + pending.length } };\n"
+      },
+      "id": "d4bd5839-f191-4c6c-ab1e-52d9f2cdb1bc",
+      "name": "Decide",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2736,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6853cda1-1c0d-4db1-9751-af1c705b2d1b",
+              "leftValue": "={{ $json.done }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c34ba492-1d76-4ecc-96ba-22f120082b15",
+      "name": "Batch Done?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2960,
+        1152
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst cfg = $('Normalize & Split PDFs').first().json;\nconst rows = [];\nfor (const it of $input.all()) rows.push(...(it.json.accepted || []));\nrows.sort((a, b) => a.q_id.localeCompare(b.q_id));\nconst now = new Date().toISOString();\nreturn rows.map(q => ({ json: {\n  row_key: `${cfg.run_id}|${q.q_id}`,\n  run_id: cfg.run_id,\n  q_id: q.q_id,\n  lecture: String(q.source_file || cfg.lecture_name).replace(/\\.pdf$/i, '').trim(),\n  topic: q.topic || '',\n  difficulty: q.difficulty,\n  type: q.type,\n  question: q.question,\n  options: JSON.stringify(q.options || []),\n  correct: JSON.stringify(q.correct_index || []),\n  accepted_answers: JSON.stringify(q.accepted_answers || []),\n  explanation: q.explanation || '',\n  source_file: q.source_file || '',\n  source_page: q.source_page ?? '',\n  evidence_quote: q.evidence_quote || '',\n  review_status: q.review_status,\n  attempts: q.attempts,\n  review_notes: q.review_notes || '',\n  lecturer: cfg.lecturer_name,\n  lecturer_email: cfg.lecturer_email,\n  created_at: now\n}}));\n"
+      },
+      "id": "a81e1451-eb9e-4973-8045-8c48ab40b313",
+      "name": "Flatten Questions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1136,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "QuestionBank",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "row_key": "={{ $json.row_key }}",
+            "run_id": "={{ $json.run_id }}",
+            "q_id": "={{ $json.q_id }}",
+            "lecture": "={{ $json.lecture }}",
+            "topic": "={{ $json.topic }}",
+            "difficulty": "={{ $json.difficulty }}",
+            "type": "={{ $json.type }}",
+            "question": "={{ $json.question }}",
+            "options": "={{ $json.options }}",
+            "correct": "={{ $json.correct }}",
+            "accepted_answers": "={{ $json.accepted_answers }}",
+            "explanation": "={{ $json.explanation }}",
+            "source_file": "={{ $json.source_file }}",
+            "source_page": "={{ $json.source_page }}",
+            "evidence_quote": "={{ $json.evidence_quote }}",
+            "review_status": "={{ $json.review_status }}",
+            "attempts": "={{ $json.attempts }}",
+            "review_notes": "={{ $json.review_notes }}",
+            "lecturer": "={{ $json.lecturer }}",
+            "created_at": "={{ $json.created_at }}",
+            "lecturer_email": "={{ $json.lecturer_email }}"
+          },
+          "matchingColumns": [
+            "row_key"
+          ],
+          "schema": [
+            {
+              "id": "row_key",
+              "displayName": "row_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "q_id",
+              "displayName": "q_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lecture",
+              "displayName": "lecture",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "topic",
+              "displayName": "topic",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "difficulty",
+              "displayName": "difficulty",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "type",
+              "displayName": "type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "question",
+              "displayName": "question",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "options",
+              "displayName": "options",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "correct",
+              "displayName": "correct",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "accepted_answers",
+              "displayName": "accepted_answers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "explanation",
+              "displayName": "explanation",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "source_file",
+              "displayName": "source_file",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "source_page",
+              "displayName": "source_page",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "evidence_quote",
+              "displayName": "evidence_quote",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "review_status",
+              "displayName": "review_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "attempts",
+              "displayName": "attempts",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "review_notes",
+              "displayName": "review_notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lecturer",
+              "displayName": "lecturer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lecturer_email",
+              "displayName": "lecturer_email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "5c3554df-b806-4848-8f34-20567df0ebb0",
+      "name": "Save to Question Bank",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1488,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst cfg = $('Normalize & Split PDFs').first().json;\nreturn [{ json: { form_create_body: { info: {\n  title: cfg.lecture_name,\n  documentTitle: `${cfg.lecture_name} - Quiz [${cfg.run_id}]`\n}}}}];\n"
+      },
+      "id": "c7bf03e9-a9aa-43bc-b94c-ee7bec20771f",
+      "name": "Build Form Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1824,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://forms.googleapis.com/v1/forms",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.form_create_body) }}",
+        "options": {}
+      },
+      "id": "7627e0ce-b293-4c84-9087-d001f3f68503",
+      "name": "Forms - Create",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2048,
+        432
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Turns approved questions into a Google Forms batchUpdate (quiz mode, auto-graded, explanation shown as feedback).\nconst formId = $input.first().json.formId;\nconst responderUri = $input.first().json.responderUri;\nconst SHOW_SOURCE_TO_STUDENTS = false;   // set true to show \"Source: file p.X\" under each question\n\nconst rows = $('Flatten Questions').all().map(i => i.json).filter(r => r.review_status !== 'needs_human_review');\nconst requests = [{ updateSettings: { settings: { quizSettings: { isQuiz: true } }, updateMask: 'quizSettings.isQuiz' } }];\n\n// Student identity fields (required, ungraded) go first. Titles are looked up again by 'Build Results Summary'.\nconst ID_FIELDS = [\n  { title: 'Student Name', description: 'Your full name as in the university records' },\n  { title: 'Student Email', description: 'Your university email' },\n  { title: 'Academic ID', description: 'Your academic (student) number' }\n];\nID_FIELDS.forEach((f, i) => requests.push({ createItem: { item: { title: f.title, description: f.description, questionItem: { question: { required: true, textQuestion: { paragraph: false } } } }, location: { index: i } } }));\n\nrows.forEach((r, idx) => {\n  const opts = JSON.parse(r.options), corr = JSON.parse(r.correct), acc = JSON.parse(r.accepted_answers);\n  const points = r.difficulty === 'hard' ? 3 : r.difficulty === 'medium' ? 2 : 1;\n  const grading = { pointValue: points, whenRight: { text: r.explanation }, whenWrong: { text: r.explanation } };\n  let question;\n  if (r.type === 'short_answer') {\n    delete grading.whenRight; delete grading.whenWrong;\n    grading.correctAnswers = { answers: acc.map(a => ({ value: a })) };\n    question = { required: true, grading, textQuestion: { paragraph: false } };\n  } else {\n    grading.correctAnswers = { answers: corr.map(i => ({ value: opts[i] })) };\n    question = { required: true, grading, choiceQuestion: {\n      type: r.type === 'multi_select' ? 'CHECKBOX' : 'RADIO',\n      options: opts.map(o => ({ value: o })),\n      shuffle: r.type !== 'true_false'\n    }};\n  }\n  let description = `Topic: ${r.topic} | ${r.difficulty} | ${points} pt`;\n  if (SHOW_SOURCE_TO_STUDENTS) description += ` | Source: ${r.source_file} p.${r.source_page}`;\n  requests.push({ createItem: { item: { title: r.question, description, questionItem: { question } }, location: { index: idx + ID_FIELDS.length } } });\n});\n\nreturn [{ json: { formId, responderUri, form_edit_url: `https://docs.google.com/forms/d/${formId}/edit`, batch_body: { requests } } }];\n"
+      },
+      "id": "0b2c687c-ebcd-4e96-98b1-8b5cef3280b4",
+      "name": "Build Quiz Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://forms.googleapis.com/v1/forms/{{ $json.formId }}:batchUpdate",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.batch_body) }}",
+        "options": {}
+      },
+      "id": "12c98fc5-0149-410b-8d9a-31c3543162db",
+      "name": "Forms - Add Quiz Items",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2736,
+        432
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Normalize & Split PDFs').first().json;\nconst form = $('Build Quiz Items').first().json;\nconst rows = $('Flatten Questions').all().map(i => i.json);\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\n\nconst ok = rows.filter(r => r.review_status !== 'needs_human_review');\nconst flagged = rows.filter(r => r.review_status === 'needs_human_review');\nconst rewritten = rows.filter(r => r.review_status === 'approved_after_rewrite').length;\n\nconst block = (r, label) => {\n  const opts = JSON.parse(r.options), corr = JSON.parse(r.correct), acc = JSON.parse(r.accepted_answers);\n  const body = opts.length\n    ? '<ol type=\"A\" class=\"opts\">' + opts.map((o, i) => `<li class=\"${corr.includes(i) ? 'correct' : ''}\" dir=\"auto\">${esc(o)}${corr.includes(i) ? ' &#10004;' : ''}</li>`).join('') + '</ol>'\n    : `<p class=\"correct\" dir=\"auto\">Accepted answers: ${esc(acc.join(' / '))}</p>`;\n  return `<div class=\"q\"><div class=\"meta\">${label} &middot; ${esc(r.topic)} &middot; ${esc(r.difficulty)} &middot; ${esc(r.type)}</div>\n<div class=\"qt\" dir=\"auto\">${esc(r.question)}</div>${body}\n<div class=\"exp\" dir=\"auto\"><b>Explanation:</b> ${esc(r.explanation)}</div>\n<div class=\"src\">Source: ${esc(r.source_file)}, page ${esc(r.source_page)}</div></div>`;\n};\n\nlet html = `<!doctype html><html><head><meta charset=\"utf-8\"><style>\nbody{font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#222;line-height:1.45}\nh1{font-size:20px;margin:0 0 4px}.sub{color:#666;margin-bottom:16px}\n.q{border:1px solid #ddd;border-radius:6px;padding:10px 12px;margin:10px 0;page-break-inside:avoid}\n.meta{color:#666;font-size:10px;text-transform:uppercase;letter-spacing:.4px}.qt{font-weight:bold;margin:4px 0}\n.opts{margin:6px 0 6px 18px;padding:0}.correct{color:#0a7a2f;font-weight:bold}\n.exp{background:#f6f8fa;padding:6px 8px;border-radius:4px;margin-top:6px}.src{color:#888;font-size:10px;margin-top:4px}\n.warn{background:#fff3cd;border:1px solid #ffe08a;padding:8px 10px;border-radius:6px;margin:16px 0}\n</style></head><body><h1>Answer Key - ${esc(cfg.lecture_name)}</h1>\n<div class=\"sub\">Run ${esc(cfg.run_id)} &middot; ${ok.length} questions in the quiz &middot; Confidential: lecturer only</div>`;\nok.forEach((r, i) => { html += block(r, 'Q' + (i + 1)); });\nif (flagged.length) {\n  html += `<div class=\"warn\"><b>${flagged.length} question(s) could not be validated automatically and were NOT added to the quiz.</b> Review them in the Question Bank sheet.</div>`;\n  flagged.forEach(r => { html += block(r, r.q_id + ' (needs review)'); });\n}\nhtml += '</body></html>';\n\nconst status = flagged.length\n  ? `${ok.length} of ${cfg.n} questions are in the quiz; ${flagged.length} need your manual review.`\n  : `All ${ok.length} questions passed automated review.`;\n\nconst skippedFiles = $('Build Chunks & Plan').first().json.skipped_files || [];\nconst skippedHtml = skippedFiles.length\n  ? `<tr><td style=\"padding:20px 28px 0;\">\n      <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#fef2f2; border:1px solid #fecaca; border-left:4px solid #dc2626; border-radius:10px;\">\n        <tr>\n          <td style=\"padding:14px 16px; font-size:13px; color:#991b1b; line-height:1.5;\">\n            <strong>&#9888; Skipped Files Warning:</strong> These files could not be read by the AI and were NOT used:\n            <ul style=\"margin:6px 0 6px 18px; padding:0;\">\n              ${skippedFiles.map(s => `<li><b>${esc(s.file)}</b> &mdash; ${esc(s.reason)}</li>`).join('')}\n            </ul>\n            <span style=\"font-size:12px; color:#7f1d1d;\">Tip: Try splitting each file into 2 smaller PDFs and submit the form again.</span>\n          </td>\n        </tr>\n      </table>\n    </td></tr>`\n  : '';\n\nconst lecturerGreeting = cfg.lecturer_name ? `Hello <strong>${esc(cfg.lecturer_name)}</strong>,` : 'Hello,';\nconst statusBg = flagged.length ? '#fffbeb' : '#ecfdf5';\nconst statusBorder = flagged.length ? '#fde68a' : '#a7f3d0';\nconst statusColor = flagged.length ? '#92400e' : '#065f46';\nconst statusIcon = flagged.length ? '&#9888;' : '&#10004;';\nconst flaggedColor = flagged.length ? '#d97706' : '#059669';\n\nconst email_html = `<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n</head>\n<body style=\"margin:0; padding:0; background-color:#f1f5f9; font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color:#1e293b;\">\n  <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f1f5f9; padding:28px 12px;\">\n    <tr>\n      <td align=\"center\">\n        <!-- Main Container Card -->\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"max-width:640px; background-color:#ffffff; border-radius:16px; overflow:hidden; border:1px solid #e2e8f0; box-shadow:0 8px 24px rgba(15,23,42,0.06);\">\n          \n          <!-- Header Banner -->\n          <tr>\n            <td style=\"background:linear-gradient(135deg,#1e3a8a 0%,#2563eb 100%); padding:28px 28px 24px; text-align:left;\">\n              <span style=\"display:inline-block; background-color:rgba(255,255,255,0.18); color:#ffffff; font-size:11px; font-weight:700; letter-spacing:0.8px; text-transform:uppercase; padding:5px 12px; border-radius:999px; margin-bottom:10px;\">\n                Action Required &bull; Quiz Review\n              </span>\n              <h1 style=\"margin:0; color:#ffffff; font-size:22px; font-weight:700; line-height:1.3;\">\n                ${esc(cfg.lecture_name)}\n              </h1>\n              <p style=\"margin:6px 0 0; color:#dbeafe; font-size:13px;\">\n                Run ID: <span style=\"font-family:monospace; background:rgba(0,0,0,0.2); padding:2px 6px; border-radius:4px; color:#ffffff;\">${esc(cfg.run_id)}</span>\n              </p>\n            </td>\n          </tr>\n\n          <!-- Greeting & Status Banner -->\n          <tr>\n            <td style=\"padding:24px 28px 0;\">\n              <p style=\"margin:0 0 14px; font-size:15px; color:#334155; line-height:1.5;\">\n                ${lecturerGreeting} your quiz is generated and ready for your review.\n              </p>\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:${statusBg}; border:1px solid ${statusBorder}; border-radius:10px;\">\n                <tr>\n                  <td style=\"padding:12px 16px; font-size:14px; font-weight:600; color:${statusColor};\">\n                    ${statusIcon} ${esc(status)}\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          ${skippedHtml}\n\n          <!-- KPI Stats Row -->\n          <tr>\n            <td style=\"padding:20px 28px 0;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\">\n                <tr>\n                  <td width=\"32%\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:14px 10px; text-align:center;\">\n                    <div style=\"font-size:20px; font-weight:700; color:#1e3a8a;\">${ok.length} <span style=\"font-size:13px; color:#64748b; font-weight:400;\">/ ${esc(cfg.n)}</span></div>\n                    <div style=\"font-size:11px; color:#64748b; text-transform:uppercase; letter-spacing:0.4px; margin-top:4px;\">In Quiz</div>\n                  </td>\n                  <td width=\"2%\"></td>\n                  <td width=\"32%\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:14px 10px; text-align:center;\">\n                    <div style=\"font-size:20px; font-weight:700; color:#2563eb;\">${rewritten}</div>\n                    <div style=\"font-size:11px; color:#64748b; text-transform:uppercase; letter-spacing:0.4px; margin-top:4px;\">Rewritten</div>\n                  </td>\n                  <td width=\"2%\"></td>\n                  <td width=\"32%\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:14px 10px; text-align:center;\">\n                    <div style=\"font-size:20px; font-weight:700; color:${flaggedColor};\">${flagged.length}</div>\n                    <div style=\"font-size:11px; color:#64748b; text-transform:uppercase; letter-spacing:0.4px; margin-top:4px;\">Needs Review</div>\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Primary Interactive Approval CTA Box -->\n          <tr>\n            <td style=\"padding:22px 28px 0;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#eff6ff; border:1px solid #bfdbfe; border-radius:12px;\">\n                <tr>\n                  <td style=\"padding:22px 20px; text-align:center;\">\n                    <div style=\"font-size:16px; font-weight:700; color:#0f172a; margin-bottom:6px;\">\n                      Ready to Publish This Quiz?\n                    </div>\n                    <p style=\"margin:0 0 18px; font-size:13px; color:#475569; line-height:1.5;\">\n                      <strong>Nothing is open to students until you approve.</strong> Review the questions and attached Answer Key PDF, then click below to approve. If you do nothing, the quiz stays closed.\n                    </p>\n                    <a href=\"__APPROVE_URL__\" target=\"_blank\" style=\"display:inline-block; background-color:#16a34a; color:#ffffff; text-decoration:none; font-size:15px; font-weight:700; padding:14px 30px; border-radius:10px; box-shadow:0 4px 12px rgba(22,163,74,0.28);\">\n                      &#9989; Review &amp; Approve Quiz &rarr;\n                    </a>\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Quick Action: Draft Google Form -->\n          <tr>\n            <td style=\"padding:16px 28px 0;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:12px;\">\n                <tr>\n                  <td style=\"padding:16px 18px;\">\n                    <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\">\n                      <tr>\n                        <td style=\"vertical-align:middle;\">\n                          <div style=\"font-size:14px; font-weight:700; color:#0f172a;\">Draft Google Form</div>\n                          <div style=\"font-size:12px; color:#64748b; margin-top:2px;\">Inspect, edit, or preview questions directly in Google Forms</div>\n                        </td>\n                        <td align=\"right\" style=\"vertical-align:middle; padding-left:12px;\">\n                          <a href=\"${form.form_edit_url}\" target=\"_blank\" style=\"display:inline-block; background-color:#ffffff; color:#2563eb; border:1px solid #bfdbfe; text-decoration:none; font-size:13px; font-weight:600; padding:9px 16px; border-radius:8px; white-space:nowrap;\">\n                            Open Form Editor\n                          </a>\n                        </td>\n                      </tr>\n                    </table>\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Exam Schedule & Resources Details -->\n          <tr>\n            <td style=\"padding:20px 28px 0;\">\n              <div style=\"font-size:12px; font-weight:700; color:#64748b; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:10px;\">\n                Exam Schedule &amp; Package Details\n              </div>\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"border:1px solid #e2e8f0; border-radius:12px; overflow:hidden; font-size:13px;\">\n                <tr>\n                  <td style=\"padding:11px 14px; background-color:#f8fafc; border-bottom:1px solid #e2e8f0; color:#475569; width:36%;\"><strong>Exam Opens (Cairo)</strong></td>\n                  <td style=\"padding:11px 14px; background-color:#ffffff; border-bottom:1px solid #e2e8f0; color:#0f172a; font-weight:600;\">${esc(cfg.exam_start_label)}</td>\n                </tr>\n                <tr>\n                  <td style=\"padding:11px 14px; background-color:#f8fafc; border-bottom:1px solid #e2e8f0; color:#475569;\"><strong>Exam Closes (Cairo)</strong></td>\n                  <td style=\"padding:11px 14px; background-color:#ffffff; border-bottom:1px solid #e2e8f0; color:#0f172a; font-weight:600;\">${esc(cfg.exam_end_label)}</td>\n                </tr>\n                <tr>\n                  <td style=\"padding:11px 14px; background-color:#f8fafc; border-bottom:1px solid #e2e8f0; color:#475569;\"><strong>Duration</strong></td>\n                  <td style=\"padding:11px 14px; background-color:#ffffff; border-bottom:1px solid #e2e8f0; color:#0f172a;\">${esc(cfg.exam_duration_min)} minutes</td>\n                </tr>\n                <tr>\n                  <td style=\"padding:11px 14px; background-color:#f8fafc; border-bottom:1px solid #e2e8f0; color:#475569;\"><strong>Answer Key</strong></td>\n                  <td style=\"padding:11px 14px; background-color:#ffffff; border-bottom:1px solid #e2e8f0; color:#0f172a;\">&#128206; Attached as PDF to this email</td>\n                </tr>\n                <tr>\n                  <td style=\"padding:11px 14px; background-color:#f8fafc; color:#475569;\"><strong>Question Bank</strong></td>\n                  <td style=\"padding:11px 14px; background-color:#ffffff; color:#0f172a;\">Saved in Google Sheet (Run <code>${esc(cfg.run_id)}</code>), tagged by topic, difficulty, and source page</td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Student Link Box -->\n          <tr>\n            <td style=\"padding:20px 28px 28px;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f8fafc; border:1px dashed #cbd5e1; border-radius:12px;\">\n                <tr>\n                  <td style=\"padding:16px 18px;\">\n                    <div style=\"font-size:13px; font-weight:700; color:#0f172a; margin-bottom:6px;\">\n                      &#127891; Student Exam Link\n                    </div>\n                    <div style=\"background-color:#ffffff; border:1px solid #e2e8f0; border-radius:8px; padding:10px 12px; margin-bottom:8px; word-break:break-all;\">\n                      <a href=\"${form.responderUri}\" target=\"_blank\" style=\"color:#2563eb; font-size:13px; font-weight:600; text-decoration:none;\">${form.responderUri}</a>\n                    </div>\n                    <p style=\"margin:0; font-size:12px; color:#64748b; line-height:1.5;\">\n                      You can share this link with your students now. It opens automatically at the scheduled start time; until then, students will see the form as unavailable.\n                    </p>\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Footer -->\n          <tr>\n            <td style=\"background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:16px 28px; text-align:center;\">\n              <p style=\"margin:0; font-size:12px; color:#94a3b8;\">\n                Automated Exam &amp; Quiz Generator &bull; Confidential Lecturer Package\n              </p>\n            </td>\n          </tr>\n\n        </table>\n      </td>\n    </tr>\n  </table>\n</body>\n</html>`;\n\nreturn [{ json: {\n  html, email_html,\n  pdf_body: { source: html, use_print: true, format: 'A4', margin: '15mm' },\n  form_edit_url: form.form_edit_url, responder_uri: form.responderUri,\n  run_log: { run_id: cfg.run_id, lecture: cfg.lecture_name, lecturer: cfg.lecturer_name, lecturer_email: cfg.lecturer_email, requested: cfg.n, in_form: ok.length, needs_human: flagged.length, rewritten, form_id: form.formId, form_edit_url: form.form_edit_url, status: 'pending_approval', created_at: new Date().toISOString() }\n}}];"
+      },
+      "id": "bf14f41f-8e65-4b13-ba49-312ad9c570c3",
+      "name": "Build Answer Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3184,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.pdfshift.io/v3/convert/pdf",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.pdf_body) }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "answer_key"
+            }
+          }
+        }
+      },
+      "id": "c4b1efe1-01e1-4c4d-b059-1e687b7f4ef1",
+      "name": "PDF - Render Answer Key",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3408,
+        432
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "\nconst b = $input.item.binary.answer_key;\nb.fileName = 'Answer_Key_' + $('Normalize & Split PDFs').first().json.run_id + '.pdf';\nb.mimeType = 'application/pdf';\nreturn { json: {}, binary: { answer_key: b } };\n"
+      },
+      "id": "26a501e5-ad08-420e-89e5-4557a02e2f0b",
+      "name": "Name PDF",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3632,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Normalize & Split PDFs').first().json.lecturer_email }}",
+        "subject": "={{ 'Quiz ready for review and approval: ' + $('Normalize & Split PDFs').first().json.lecture_name }}",
+        "message": "={{ $('Build Answer Key').first().json.email_html.replace('__APPROVE_URL__', $execution.resumeFormUrl) }}",
+        "options": {
+          "appendAttribution": false,
+          "attachmentsUi": {
+            "attachmentsBinary": [
+              {
+                "property": "answer_key"
+              }
+            ]
+          }
+        }
+      },
+      "id": "94fca9aa-3af2-46e4-a8e3-618a3401a473",
+      "name": "Email Lecturer - Draft Package",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3856,
+        432
+      ],
+      "webhookId": "203d1b62-f77d-4492-8c22-5a52eef1553e"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nreturn [{ json: $('Build Answer Key').first().json.run_log }];\n"
+      },
+      "id": "24a2cb5e-c120-411a-9711-9a33292fa142",
+      "name": "Prepare Run Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4080,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1656716543,
+          "mode": "list",
+          "cachedResultName": "Runs",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit#gid=1656716543"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "run_id": "={{ $json.run_id }}",
+            "lecture": "={{ $json.lecture }}",
+            "lecturer": "={{ $json.lecturer }}",
+            "lecturer_email": "={{ $json.lecturer_email }}",
+            "requested": "={{ $json.requested }}",
+            "in_form": "={{ $json.in_form }}",
+            "needs_human": "={{ $json.needs_human }}",
+            "rewritten": "={{ $json.rewritten }}",
+            "form_id": "={{ $json.form_id }}",
+            "form_edit_url": "={{ $json.form_edit_url }}",
+            "status": "={{ $json.status }}",
+            "created_at": "={{ $json.created_at }}"
+          },
+          "matchingColumns": [
+            "run_id"
+          ],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lecture",
+              "displayName": "lecture",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lecturer",
+              "displayName": "lecturer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lecturer_email",
+              "displayName": "lecturer_email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "requested",
+              "displayName": "requested",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "in_form",
+              "displayName": "in_form",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "needs_human",
+              "displayName": "needs_human",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "rewritten",
+              "displayName": "rewritten",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "form_id",
+              "displayName": "form_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "form_edit_url",
+              "displayName": "form_edit_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "4f5ef90e-6b52-4f2f-a445-26a180e08b03",
+      "name": "Log Run",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        4304,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "form",
+        "formTitle": "Approve quiz for students",
+        "formDescription": "Confirm that you reviewed the questions and the answer key. Approving schedules the quiz to open and close automatically.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Decision",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Approve"
+                  },
+                  {
+                    "option": "Keep as draft"
+                  }
+                ]
+              },
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "afc79c01-8aca-4127-a38c-00d79054e58e",
+      "name": "Wait for Lecturer Approval",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        4528,
+        432
+      ],
+      "webhookId": "e2b9ab6c-045c-483a-bd85-4f918c540fb5"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "91f8350b-f0d2-4114-a2a7-524aab2e941b",
+              "leftValue": "={{ $json.Decision }}",
+              "rightValue": "Approve",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b21db5d2-4099-472c-9e29-2ec46a5b9b04",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4752,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://forms.googleapis.com/v1/forms/{{ $('Build Quiz Items').first().json.formId }}:setPublishSettings",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ publishSettings: { publishState: { isPublished: true, isAcceptingResponses: true } }, updateMask: '*' }) }}",
+        "options": {}
+      },
+      "id": "73baf9a0-c4dd-4a2a-ac37-70ccc40cb38f",
+      "name": "Forms - Publish",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5424,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1656716543,
+          "mode": "list",
+          "cachedResultName": "Runs",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit#gid=1656716543"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "run_id"
+          ],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lecture",
+              "displayName": "lecture",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "lecturer",
+              "displayName": "lecturer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "lecturer_email",
+              "displayName": "lecturer_email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "requested",
+              "displayName": "requested",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "in_form",
+              "displayName": "in_form",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "needs_human",
+              "displayName": "needs_human",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "rewritten",
+              "displayName": "rewritten",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "form_id",
+              "displayName": "form_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "form_edit_url",
+              "displayName": "form_edit_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "aeb099ec-9443-4ee1-8395-57767a355519",
+      "name": "Mark Published",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        5872,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Normalize & Split PDFs').first().json.lecturer_email }}",
+        "subject": "={{ 'Reminder - quiz is now open: ' + $('Normalize & Split PDFs').first().json.lecture_name }}",
+        "message": "={{ `\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n</head>\n<body style=\"margin:0; padding:0; background-color:#f1f5f9; font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color:#1e293b;\">\n  <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f1f5f9; padding:28px 12px;\">\n    <tr>\n      <td align=\"center\">\n        <!-- Main Container Card -->\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"max-width:600px; background-color:#ffffff; border-radius:16px; overflow:hidden; border:1px solid #e2e8f0; box-shadow:0 8px 24px rgba(15,23,42,0.06);\">\n          \n          <!-- Live Green Header Banner -->\n          <tr>\n            <td style=\"background:linear-gradient(135deg,#065f46 0%,#10b981 100%); padding:28px 28px 24px; text-align:left;\">\n              <span style=\"display:inline-block; background-color:rgba(255,255,255,0.2); color:#ffffff; font-size:11px; font-weight:700; letter-spacing:0.8px; text-transform:uppercase; padding:5px 12px; border-radius:999px; margin-bottom:10px;\">\n                &#128994; Live Now &bull; Quiz Open\n              </span>\n              <h1 style=\"margin:0; color:#ffffff; font-size:22px; font-weight:700; line-height:1.3;\">\n                ${$('Normalize & Split PDFs').first().json.lecture_name}\n              </h1>\n              <p style=\"margin:6px 0 0; color:#d1fae5; font-size:13px;\">\n                Reminder: Your quiz is currently active and open to students.\n              </p>\n            </td>\n          </tr>\n\n          <!-- Status & Auto-Close Schedule -->\n          <tr>\n            <td style=\"padding:24px 28px 0;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#ecfdf5; border:1px solid #a7f3d0; border-radius:12px; overflow:hidden; font-size:13px;\">\n                <tr>\n                  <td style=\"padding:12px 16px; border-bottom:1px solid #a7f3d0; color:#065f46; width:38%;\"><strong>Current Status</strong></td>\n                  <td style=\"padding:12px 16px; border-bottom:1px solid #a7f3d0; color:#047857; font-weight:700;\">&#10004; Open &amp; Accepting Responses</td>\n                </tr>\n                <tr>\n                  <td style=\"padding:12px 16px; color:#065f46;\"><strong>Closes Automatically</strong></td>\n                  <td style=\"padding:12px 16px; color:#0f172a; font-weight:700;\">${$('Normalize & Split PDFs').first().json.exam_end_label} (Cairo time)</td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Student Link Interactive Box -->\n          <tr>\n            <td style=\"padding:20px 28px 0;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:12px;\">\n                <tr>\n                  <td style=\"padding:20px; text-align:center;\">\n                    <div style=\"font-size:15px; font-weight:700; color:#0f172a; margin-bottom:6px;\">\n                      &#127891; Active Student Exam Link\n                    </div>\n                    <p style=\"margin:0 0 14px; font-size:13px; color:#475569;\">\n                      Share this link with your students or click below to preview the live form:\n                    </p>\n                    <div style=\"background-color:#ffffff; border:1px solid #cbd5e1; border-radius:8px; padding:10px 12px; margin-bottom:16px; word-break:break-all; text-align:left;\">\n                      <a href=\"${$('Build Answer Key').first().json.responder_uri}\" target=\"_blank\" style=\"color:#2563eb; font-size:13px; font-weight:600; text-decoration:none;\">${$('Build Answer Key').first().json.responder_uri}</a>\n                    </div>\n                    <a href=\"${$('Build Answer Key').first().json.responder_uri}\" target=\"_blank\" style=\"display:inline-block; background-color:#059669; color:#ffffff; text-decoration:none; font-size:14px; font-weight:600; padding:12px 26px; border-radius:10px; box-shadow:0 4px 10px rgba(5,150,105,0.25);\">\n                      Open Live Student Form\n                    </a>\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Troubleshooting & Results Info -->\n          <tr>\n            <td style=\"padding:20px 28px 28px;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#fffbeb; border:1px solid #fde68a; border-left:4px solid #f59e0b; border-radius:10px;\">\n                <tr>\n                  <td style=\"padding:14px 16px; font-size:13px; color:#78350f; line-height:1.5;\">\n                    <strong>&#9881; Quick Tip:</strong> If the form is not accepting responses, open the editor and press <strong>Publish</strong> once:\n                    <div style=\"margin-top:10px;\">\n                      <a href=\"${$('Build Answer Key').first().json.form_edit_url}\" target=\"_blank\" style=\"display:inline-block; background-color:#ffffff; color:#b45309; border:1px solid #fcd34d; text-decoration:none; font-size:12px; font-weight:700; padding:7px 14px; border-radius:6px;\">\n                        Open Form Editor\n                      </a>\n                    </div>\n                  </td>\n                </tr>\n              </table>\n\n              <p style=\"margin:16px 0 0; font-size:13px; color:#475569; text-align:center; line-height:1.5;\">\n                &#128202; You will automatically receive the <strong>results summary</strong> once the quiz closes.\n              </p>\n            </td>\n          </tr>\n\n          <!-- Footer -->\n          <tr>\n            <td style=\"background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:16px 28px; text-align:center;\">\n              <p style=\"margin:0; font-size:12px; color:#94a3b8;\">\n                Automated Exam &amp; Quiz Generator &bull; Confidential Lecturer Package\n              </p>\n            </td>\n          </tr>\n\n        </table>\n      </td>\n    </tr>\n  </table>\n</body>\n</html>\n` }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a8cdbb13-ebf8-47e9-bf8d-978b3190437f",
+      "name": "Email Lecturer - Published",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        6096,
+        336
+      ],
+      "webhookId": "38ef6dc3-5146-4adf-8c19-dc0ce796e5ee"
+    },
+    {
+      "parameters": {
+        "content": "## Exam & Quiz Generator (Main pipeline)\n**Webhook (lecturer form + PDFs) -> parse & validate -> PDF transcription (page-tagged) -> question plan -> Writer -> deterministic validation -> blind-solve Reviewer -> rewrite loop (max 3) -> Question Bank -> Google Form quiz (unpublished) -> PDF answer key -> email to lecturer -> approval -> scheduled publish -> auto close -> results email.**\n\nSetup checklist:\n0. Intake: the workflow starts at the Webhook `Get New Quiz Gen Request` (POST, path `EQG`, multipart/form-data, binary property `data`). Point the lecturer-facing form to its production URL. Expected fields: Lecturer Name, Lecturer Email, Course Name, Exam Title, Number of Questions (1-50), Difficulty Mix, Question Types, Exam Start Date & Time, Exam Duration (minutes), Ownership Confirmation (required) + one or more PDF files.\n   - Difficulty Mix example: 'Easy 50% / Medium 30% / Hard 20%' (must total 100).\n   - Close time = start + duration (Cairo time). ISO start time (2026-12-06T14:00) is safest; other formats are read using DATE_ORDER ('MDY' or 'DMY') in the `Normalize & Split PDFs` node.\n1. Credentials: Gemini API key, Google Sheets, Gmail, Google OAuth2 API (enable *Forms API* + *Drive API*; scopes `forms.body` + `forms.responses.readonly`), PDFShift (Basic auth: user `api`, password = API key).\n2. Create a Google Sheet with tabs **QuestionBank** and **Runs**, paste the spreadsheet ID into the 3 Sheets nodes.\n3. QuestionBank header row: row_key, run_id, q_id, lecture, topic, difficulty, type, question, options, correct, accepted_answers, explanation, source_file, source_page, evidence_quote, review_status, attempts, review_notes, lecturer, created_at\n4. Runs header row: run_id, lecture, lecturer, lecturer_email, requested, in_form, needs_human, rewritten, form_id, form_edit_url, status, created_at",
+        "height": 500,
+        "width": 720,
+        "color": 4
+      },
+      "id": "575fcd45-9675-4539-839e-2b2cf85b6850",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -16,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Quality gates\n- **Layer 1 (code):** schema, option rules, evidence_quote must exist verbatim on the cited page, duplicate check.\n- **Layer 2 (AI):** Reviewer solves each question blind; its answer must equal the Writer's answer.\n- Failed questions go back to the Writer with feedback (max 3 tries) and are flagged `needs_human_review` instead of silently dropped.\n- Writer and Reviewer currently both use Gemini models. Swapping the Reviewer for a Claude/OpenAI chat model would give less correlated errors.",
+        "height": 200,
+        "width": 560,
+        "color": 6
+      },
+      "id": "02204caf-1968-4cdc-85ad-a98f83c299c4",
+      "name": "Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1728,
+        1072
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Guardrails\n- Ownership checkbox is mandatory.\n- Questions come only from the uploaded material; no web/search tool is given to the agents.\n- Form stays unpublished until the lecturer approves by email.\n- Publishing and closing follow the exam window automatically. If the window already passed when approval arrives, nothing is published and the lecturer is notified.\n- 'Keep as draft' leaves the form unpublished.\n- `forms.setPublishSettings` is new: if it errors, the lecturer publishes manually from the Form editor.",
+        "height": 248,
+        "width": 480,
+        "color": 3
+      },
+      "id": "4f07e622-d675-41d6-9a93-216b69e03841",
+      "name": "Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        3104,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads ONE Webhook submission (multipart/form-data) and emits one item per uploaded PDF.\nconst item = $input.first();\n// In n8n Webhook nodes, multipart text fields live inside `json.body`\nconst row = (item.json && typeof item.json.body === 'object') ? item.json.body : item.json;\nconst keys = Object.keys(row);\n\nconst pick = (...names) => {\n  for (const n of names) {\n    const k = keys.find(k => k.trim().toLowerCase() === n.toLowerCase()) ||\n              keys.find(k => k.trim().toLowerCase().includes(n.toLowerCase()));\n    if (k !== undefined && row[k] !== undefined && String(row[k]).trim() !== '') return row[k];\n  }\n  return '';\n};\n\nconst list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);\n\n// Extract uploaded PDFs from binary properties (e.g. \"Lecture PDFs\", \"Lecture_PDFs_0\", etc.)\nconst binaryObj = item.binary || {};\nconst pdfEntries = Object.entries(binaryObj).filter(([key, file]) => {\n  const mime = (file.mimeType || '').toLowerCase();\n  const name = (file.fileName || '').toLowerCase();\n  return mime === 'application/pdf' || name.endsWith('.pdf');\n});\n\nif (!pdfEntries.length) {\n  throw new Error('No uploaded PDF file found in the Webhook request (check binary data).');\n}\n\nconst base = {\n  'Lecturer Name': String(pick('Lecturer Name', 'Doctor Name', 'Name')).trim(),\n  'Lecturer Email': String(pick('Lecturer Email', 'Email Address', 'Email')).trim(),\n  'Course Name': String(pick('Course Name', 'Course', 'Subject')).trim(),\n  'Exam Title': String(pick('Exam Title', 'Exam Name', 'Quiz Title')).trim(),\n  'Exam Duration': pick('Exam Duration', 'Duration'),\n  'Exam Start': pick('Exam Start Date & Time', 'Exam Start', 'Start Time', 'Start'),\n  'Number of Questions': pick('Number of Questions', 'Questions'),\n  'Difficulty Mix': pick('Difficulty Mix', 'Difficulty'),\n  'Easy %': pick('Easy'),\n  'Medium %': pick('Medium'),\n  'Hard %': pick('Hard'),\n  'Question Types': list(pick('Question Types', 'Types')),\n  'Ownership Confirmation': list(pick('Ownership Confirmation', 'Ownership'))\n};\n\n// Emit one item per PDF, keeping the file accessible under `binary.data` for downstream nodes\nreturn pdfEntries.map(([origKey, fileData], i) => ({\n  json: {\n    ...base,\n    file_name: fileData.fileName || `lecture_${i + 1}.pdf`,\n    file_index: i + 1,\n    total_files: pdfEntries.length\n  },\n  binary: {\n    data: fileData\n  }\n}));"
+      },
+      "id": "76d691dc-03c6-4eb9-8051-c125f47a9c42",
+      "name": "Parse Form Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        16,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.6-flash",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.1,
+      "position": [
+        1496,
+        1080
+      ],
+      "id": "6390bbaf-c160-4b10-b371-3d29734dec47",
+      "name": "Google Gemini Chat Model"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "id": "b869336b-9974-45c4-9b40-01024118a9af",
+      "name": "Reviewer Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        2280,
+        952
+      ]
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.7-flash",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.1,
+      "position": [
+        2408,
+        952
+      ],
+      "id": "28a8b7b9-a820-4511-a556-c397b32a5339",
+      "name": "Google Gemini"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f1e3c19c-788a-4da3-9862-9210165c2530",
+              "leftValue": "={{ new Date($('Normalize & Split PDFs').first().json.exam_end_iso).getTime() > Date.now() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4976,
+        432
+      ],
+      "id": "e0bd6952-6c06-4f04-96ac-6b7026ed5e71",
+      "name": "Exam Window Still Open?"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Normalize & Split PDFs').first().json.lecturer_email }}",
+        "subject": "={{ 'Quiz NOT published (exam window already passed): ' + $('Normalize & Split PDFs').first().json.lecture_name }}",
+        "message": "={{ `\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n</head>\n<body style=\"margin:0; padding:0; background-color:#f1f5f9; font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color:#1e293b;\">\n  <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f1f5f9; padding:28px 12px;\">\n    <tr>\n      <td align=\"center\">\n        <!-- Main Container Card -->\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"max-width:600px; background-color:#ffffff; border-radius:16px; overflow:hidden; border:1px solid #e2e8f0; box-shadow:0 8px 24px rgba(15,23,42,0.06);\">\n          \n          <!-- Alert Header Banner -->\n          <tr>\n            <td style=\"background:linear-gradient(135deg,#991b1b 0%,#dc2626 100%); padding:28px 28px 24px; text-align:left;\">\n              <span style=\"display:inline-block; background-color:rgba(255,255,255,0.18); color:#ffffff; font-size:11px; font-weight:700; letter-spacing:0.8px; text-transform:uppercase; padding:5px 12px; border-radius:999px; margin-bottom:10px;\">\n                &#9200; Approval Expired &bull; Not Published\n              </span>\n              <h1 style=\"margin:0; color:#ffffff; font-size:22px; font-weight:700; line-height:1.3;\">\n                ${$('Normalize & Split PDFs').first().json.lecture_name}\n              </h1>\n              <p style=\"margin:6px 0 0; color:#fee2e2; font-size:13px;\">\n                The scheduled exam window ended before approval was received.\n              </p>\n            </td>\n          </tr>\n\n          <!-- Explanation Message -->\n          <tr>\n            <td style=\"padding:24px 28px 0;\">\n              <p style=\"margin:0 0 16px; font-size:15px; color:#334155; line-height:1.6;\">\n                Hello, because the approval was not completed before the scheduled deadline, <strong>this quiz was kept closed and was NOT published to students.</strong>\n              </p>\n\n              <!-- Missed Window Details Box -->\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#fef2f2; border:1px solid #fecaca; border-radius:12px; overflow:hidden; font-size:13px;\">\n                <tr>\n                  <td style=\"padding:12px 16px; border-bottom:1px solid #fecaca; color:#7f1d1d; width:38%;\"><strong>Status</strong></td>\n                  <td style=\"padding:12px 16px; border-bottom:1px solid #fecaca; color:#b91c1c; font-weight:700;\">Expired &mdash; Closed to Students</td>\n                </tr>\n                <tr>\n                  <td style=\"padding:12px 16px; border-bottom:1px solid #fecaca; color:#7f1d1d;\"><strong>Scheduled Start</strong></td>\n                  <td style=\"padding:12px 16px; border-bottom:1px solid #fecaca; color:#1e293b; font-weight:600;\">${$('Normalize & Split PDFs').first().json.exam_start_label} (Cairo)</td>\n                </tr>\n                <tr>\n                  <td style=\"padding:12px 16px; color:#7f1d1d;\"><strong>Scheduled End</strong></td>\n                  <td style=\"padding:12px 16px; color:#1e293b; font-weight:600;\">${$('Normalize & Split PDFs').first().json.exam_end_label} (Cairo)</td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Next Steps & Interactive CTA -->\n          <tr>\n            <td style=\"padding:22px 28px 28px;\">\n              <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:12px;\">\n                <tr>\n                  <td style=\"padding:20px; text-align:center;\">\n                    <div style=\"font-size:15px; font-weight:700; color:#0f172a; margin-bottom:6px;\">\n                      Want to Reschedule This Quiz?\n                    </div>\n                    <p style=\"margin:0 0 18px; font-size:13px; color:#475569; line-height:1.5;\">\n                      Submit the generator form again with a new start time. Your previously generated draft form is still saved and accessible below:\n                    </p>\n                    <a href=\"${$('Build Answer Key').first().json.form_edit_url}\" target=\"_blank\" style=\"display:inline-block; background-color:#2563eb; color:#ffffff; text-decoration:none; font-size:14px; font-weight:600; padding:12px 26px; border-radius:10px; box-shadow:0 4px 10px rgba(37,99,235,0.22);\">\n                      &#128196; Open Saved Draft Form &nearr;\n                    </a>\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Footer -->\n          <tr>\n            <td style=\"background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:16px 28px; text-align:center;\">\n              <p style=\"margin:0; font-size:12px; color:#94a3b8;\">\n                Automated Exam &amp; Quiz Generator &bull; Confidential Lecturer Package\n              </p>\n            </td>\n          </tr>\n\n        </table>\n      </td>\n    </tr>\n  </table>\n</body>\n</html>\n` }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5200,
+        528
+      ],
+      "id": "454d275e-bbfa-4774-b879-b3db3d9f032f",
+      "name": "Email Lecturer - Window Passed",
+      "webhookId": "8d941b38-e9cf-44be-94fc-c2baeda8bb50"
+    },
+    {
+      "parameters": {
+        "resume": "specificTime",
+        "dateTime": "={{ $('Normalize & Split PDFs').first().json.exam_start_iso }}"
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        5200,
+        336
+      ],
+      "id": "dd7af187-b7d5-4db6-8dd2-dfba33c11f0b",
+      "name": "Wait Until Exam Start",
+      "webhookId": "a16b93ab-2c55-48e3-81ef-ef9503e4f438"
+    },
+    {
+      "parameters": {
+        "resume": "specificTime",
+        "dateTime": "={{ $('Normalize & Split PDFs').first().json.exam_end_iso }}"
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        6320,
+        336
+      ],
+      "id": "c888efa4-a93a-4224-9dc0-e2e4f0f94e0e",
+      "name": "Wait Until Exam End",
+      "webhookId": "ba71b415-1c33-4e0d-b7e5-fa788dccfa52"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://forms.googleapis.com/v1/forms/{{ $('Build Quiz Items').first().json.formId }}:setPublishSettings",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ publishSettings: { publishState: { isPublished: true, isAcceptingResponses: false } }, updateMask: '*' }) }}",
+        "options": {}
+      },
+      "id": "25522867-f916-44d6-841a-6381a2e9fb05",
+      "name": "Forms - Close",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        6544,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nreturn [{ json: { ...$('Build Answer Key').first().json.run_log, status: 'published' } }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5648,
+        336
+      ],
+      "id": "0cf9b38f-0a0a-4e63-8044-938525dea27d",
+      "name": "Prepare Published Log"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Normalize & Split PDFs').first().json.lecturer_email }}",
+        "subject": "={{ 'Quiz closed - results: ' + $('Normalize & Split PDFs').first().json.lecture_name }}",
+        "message": "={{ $json.summary_html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        7440,
+        336
+      ],
+      "id": "16be8329-3b64-4224-bd1f-254f1abf5a6c",
+      "name": "Email Lecturer - Quiz Closed",
+      "webhookId": "5018bbcd-7052-4a7c-93b2-979e0db4e314"
+    },
+    {
+      "parameters": {
+        "url": "=https://forms.googleapis.com/v1/forms/{{ $('Build Quiz Items').first().json.formId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "options": {}
+      },
+      "id": "7109e5fe-d0c4-4a48-98a2-768f764e8dab",
+      "name": "Forms - Get Form",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        6768,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://forms.googleapis.com/v1/forms/{{ $('Build Quiz Items').first().json.formId }}/responses",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "options": {}
+      },
+      "id": "e034de48-4f2d-4012-985f-b45aa802d21f",
+      "name": "Forms - Get Responses",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        6992,
+        336
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds the results summary email after the exam window closed.\nconst cfg = $('Normalize & Split PDFs').first().json;\nconst form = $('Forms - Get Form').first().json;\nconst responses = $('Forms - Get Responses').first().json.responses || [];\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\n\nconst items = form.items || [];\nconst qid = t => items.find(i => String(i.title || '').trim() === t)?.questionItem?.question?.questionId;\nconst idName = qid('Student Name'), idMail = qid('Student Email'), idAcad = qid('Academic ID');\nconst maxScore = items.reduce((s, i) => s + (i.questionItem?.question?.grading?.pointValue || 0), 0);\nconst text = (r, id) => String(r.answers?.[id]?.textAnswers?.answers?.[0]?.value || '').trim();\n\nconst rows = responses.map(r => ({\n  name: text(r, idName),\n  email: text(r, idMail),\n  acad: text(r, idAcad),\n  score: Number(r.totalScore ?? 0),\n  at: r.lastSubmittedTime || r.createTime || ''\n}));\n\nconst seen = {};\nrows.forEach(r => { const k = r.acad.toLowerCase(); if (k) seen[k] = (seen[k] || 0) + 1; });\nrows.forEach(r => { r.dup = !!r.acad && seen[r.acad.toLowerCase()] > 1; });\nrows.sort((a, b) => a.name.localeCompare(b.name));\n\nconst pct = s => maxScore ? Math.round(100 * s / maxScore) : 0;\nconst fmtTime = iso => {\n  const dt = DateTime.fromISO(iso, { zone: 'utc' }).setZone('Africa/Cairo');\n  return dt.isValid ? dt.setLocale('en').toFormat('d LLL, h:mm a') : '';\n};\n\nconst hasDups = rows.some(r => r.dup);\n\n// Helper for color-coded grade badges\nconst gradeStyle = p => {\n  if (p >= 75) return { bg: '#dcfce7', color: '#166534', bar: '#16a34a' };\n  if (p >= 50) return { bg: '#dbeafe', color: '#1e40af', bar: '#2563eb' };\n  return { bg: '#fee2e2', color: '#991b1b', bar: '#dc2626' };\n};\n\nlet bodyContent = '';\n\nif (!rows.length) {\n  bodyContent = `\n    <tr>\n      <td style=\"padding:28px;\">\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f8fafc; border:1px dashed #cbd5e1; border-radius:12px;\">\n          <tr>\n            <td style=\"padding:32px 20px; text-align:center;\">\n              <div style=\"font-size:28px; margin-bottom:8px;\">&#128237;</div>\n              <div style=\"font-size:16px; font-weight:700; color:#0f172a; margin-bottom:4px;\">No Submissions Recorded</div>\n              <p style=\"margin:0; font-size:13px; color:#64748b;\">No student submitted this quiz before the exam window closed.</p>\n            </td>\n          </tr>\n        </table>\n      </td>\n    </tr>`;\n} else {\n  const scores = rows.map(r => r.score);\n  const avg = scores.reduce((a, b) => a + b, 0) / scores.length;\n  const highest = Math.max(...scores);\n  const lowest = Math.min(...scores);\n\n  const dupBanner = hasDups\n    ? `<tr>\n        <td style=\"padding:16px 28px 0;\">\n          <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#fffbeb; border:1px solid #fde68a; border-left:4px solid #f59e0b; border-radius:10px;\">\n            <tr>\n              <td style=\"padding:12px 16px; font-size:13px; color:#92400e;\">\n                <strong>&#9888; Duplicate Submissions Detected:</strong> Some students submitted more than once (highlighted in yellow below).\n              </td>\n            </tr>\n          </table>\n        </td>\n      </tr>`\n    : '';\n\n  const tableRows = rows.map((r, i) => {\n    const p = pct(r.score);\n    const gs = gradeStyle(p);\n    const rowBg = r.dup ? '#fffbeb' : (i % 2 === 1 ? '#f8fafc' : '#ffffff');\n    const dupTag = r.dup\n      ? `<span style=\"display:inline-block; background-color:#fef3c7; color:#b45309; border:1px solid #fcd34d; font-size:10px; font-weight:700; padding:1px 6px; border-radius:999px; margin-left:4px;\">&#9888; DUP</span>`\n      : '';\n\n    return `\n      <tr style=\"background-color:${rowBg};\">\n        <td style=\"padding:10px 10px; border-bottom:1px solid #e2e8f0; color:#64748b; font-size:12px; text-align:center;\">${i + 1}</td>\n        <td style=\"padding:10px 10px; border-bottom:1px solid #e2e8f0; color:#0f172a; font-weight:600; font-size:13px;\">\n          ${esc(r.name) || '<span style=\"color:#94a3b8;\">N/A</span>'}\n          ${r.email ? `<div style=\"font-size:11px; font-weight:400; margin-top:2px;\"><a href=\"mailto:${esc(r.email)}\" style=\"color:#2563eb; text-decoration:none;\">${esc(r.email)}</a></div>` : ''}\n        </td>\n        <td style=\"padding:10px 10px; border-bottom:1px solid #e2e8f0; color:#334155; font-family:monospace; font-size:12px; white-space:nowrap;\">\n          ${esc(r.acad) || '-'}${dupTag}\n        </td>\n        <td style=\"padding:10px 10px; border-bottom:1px solid #e2e8f0; text-align:right; white-space:nowrap;\">\n          <div style=\"font-size:13px; font-weight:700; color:#0f172a;\">${r.score} <span style=\"font-size:11px; color:#64748b; font-weight:400;\">/ ${maxScore}</span></div>\n          <div style=\"margin-top:4px; background-color:#e2e8f0; border-radius:999px; height:5px; width:64px; margin-left:auto; overflow:hidden;\">\n            <div style=\"background-color:${gs.bar}; height:5px; width:${Math.min(100, Math.max(0, p))}%;\"></div>\n          </div>\n        </td>\n        <td style=\"padding:10px 10px; border-bottom:1px solid #e2e8f0; text-align:center; white-space:nowrap;\">\n          <span style=\"display:inline-block; background-color:${gs.bg}; color:${gs.color}; font-size:11px; font-weight:700; padding:3px 8px; border-radius:999px;\">${p}%</span>\n        </td>\n        <td style=\"padding:10px 10px; border-bottom:1px solid #e2e8f0; color:#64748b; font-size:11px; white-space:nowrap;\">\n          ${esc(fmtTime(r.at))}\n        </td>\n      </tr>`;\n  }).join('');\n\n  bodyContent = `\n    <!-- 4 KPI Stat Cards -->\n    <tr>\n      <td style=\"padding:24px 28px 0;\">\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\">\n          <tr>\n            <td width=\"23.5%\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px 8px; text-align:center;\">\n              <div style=\"font-size:20px; font-weight:700; color:#1e3a8a;\">${rows.length}</div>\n              <div style=\"font-size:10px; color:#64748b; text-transform:uppercase; letter-spacing:0.4px; margin-top:4px;\">Submissions</div>\n            </td>\n            <td width=\"2%\"></td>\n            <td width=\"23.5%\" style=\"background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px 8px; text-align:center;\">\n              <div style=\"font-size:20px; font-weight:700; color:#4f46e5;\">${pct(avg)}%</div>\n              <div style=\"font-size:10px; color:#64748b; text-transform:uppercase; letter-spacing:0.4px; margin-top:4px;\">Avg (${avg.toFixed(1)}/${maxScore})</div>\n            </td>\n            <td width=\"2%\"></td>\n            <td width=\"23.5%\" style=\"background-color:#f0fdf4; border:1px solid #bbf7d0; border-radius:10px; padding:12px 8px; text-align:center;\">\n              <div style=\"font-size:20px; font-weight:700; color:#15803d;\">${highest}<span style=\"font-size:12px; font-weight:400; color:#166534;\">/${maxScore}</span></div>\n              <div style=\"font-size:10px; color:#166534; text-transform:uppercase; letter-spacing:0.4px; margin-top:4px;\">Highest (${pct(highest)}%)</div>\n            </td>\n            <td width=\"2%\"></td>\n            <td width=\"23.5%\" style=\"background-color:#fef2f2; border:1px solid #fecaca; border-radius:10px; padding:12px 8px; text-align:center;\">\n              <div style=\"font-size:20px; font-weight:700; color:#b91c1c;\">${lowest}<span style=\"font-size:12px; font-weight:400; color:#991b1b;\">/${maxScore}</span></div>\n              <div style=\"font-size:10px; color:#991b1b; text-transform:uppercase; letter-spacing:0.4px; margin-top:4px;\">Lowest (${pct(lowest)}%)</div>\n            </td>\n          </tr>\n        </table>\n      </td>\n    </tr>\n\n    ${dupBanner}\n\n    <!-- Student Results Table -->\n    <tr>\n      <td style=\"padding:20px 28px 0;\">\n        <div style=\"font-size:12px; font-weight:700; color:#64748b; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:10px;\">\n          Student Breakdown (Sorted Alphabetically)\n        </div>\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"border:1px solid #e2e8f0; border-radius:12px; overflow:hidden; border-collapse:separate;\">\n          <thead>\n            <tr style=\"background-color:#f1f5f9;\">\n              <th style=\"padding:10px 10px; border-bottom:1px solid #cbd5e1; font-size:11px; color:#475569; text-align:center; width:30px;\">#</th>\n              <th style=\"padding:10px 10px; border-bottom:1px solid #cbd5e1; font-size:11px; color:#475569; text-align:left;\">Student</th>\n              <th style=\"padding:10px 10px; border-bottom:1px solid #cbd5e1; font-size:11px; color:#475569; text-align:left;\">Academic ID</th>\n              <th style=\"padding:10px 10px; border-bottom:1px solid #cbd5e1; font-size:11px; color:#475569; text-align:right;\">Score</th>\n              <th style=\"padding:10px 10px; border-bottom:1px solid #cbd5e1; font-size:11px; color:#475569; text-align:center;\">Grade</th>\n              <th style=\"padding:10px 10px; border-bottom:1px solid #cbd5e1; font-size:11px; color:#475569; text-align:left;\">Submitted</th>\n            </tr>\n          </thead>\n          <tbody>\n            ${tableRows}\n          </tbody>\n        </table>\n      </td>\n    </tr>`;\n}\n\nconst formBtn = form.formId\n  ? `<tr>\n      <td style=\"padding:22px 28px 0; text-align:center;\">\n        <a href=\"https://docs.google.com/forms/d/${esc(form.formId)}/edit#responses\" target=\"_blank\" style=\"display:inline-block; background-color:#4f46e5; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:11px 24px; border-radius:10px; box-shadow:0 4px 10px rgba(79,70,229,0.22);\">\n          &#128203; View Detailed Responses in Google Forms\n        </a>\n      </td>\n    </tr>`\n  : '';\n\nconst html = `<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n</head>\n<body style=\"margin:0; padding:0; background-color:#f1f5f9; font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color:#1e293b;\">\n  <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"background-color:#f1f5f9; padding:28px 12px;\">\n    <tr>\n      <td align=\"center\">\n        <!-- Main Container Card -->\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"max-width:720px; background-color:#ffffff; border-radius:16px; overflow:hidden; border:1px solid #e2e8f0; box-shadow:0 8px 24px rgba(15,23,42,0.06);\">\n          \n          <!-- Header Banner -->\n          <tr>\n            <td style=\"background:linear-gradient(135deg,#312e81 0%,#4f46e5 100%); padding:28px 28px 24px; text-align:left;\">\n              <span style=\"display:inline-block; background-color:rgba(255,255,255,0.18); color:#ffffff; font-size:11px; font-weight:700; letter-spacing:0.8px; text-transform:uppercase; padding:5px 12px; border-radius:999px; margin-bottom:10px;\">\n                &#128202; Post-Exam Report &bull; Closed\n              </span>\n              <h1 style=\"margin:0; color:#ffffff; font-size:22px; font-weight:700; line-height:1.3;\">\n                ${esc(cfg.lecture_name)}\n              </h1>\n              <p style=\"margin:6px 0 0; color:#e0e7ff; font-size:13px;\">\n                Closed on <strong>${esc(cfg.exam_end_label)}</strong> (Cairo time) &bull; Form no longer accepts responses\n              </p>\n            </td>\n          </tr>\n\n          ${bodyContent}\n\n          ${formBtn}\n\n          <!-- Confidentiality Note & Footer -->\n          <tr>\n            <td style=\"padding:22px 28px 24px; text-align:center;\">\n              <p style=\"margin:0; font-size:12px; color:#64748b; line-height:1.5;\">\n                &#128274; Only you receive this email. Scores reflect auto-graded totals from Google Forms.\n              </p>\n            </td>\n          </tr>\n          <tr>\n            <td style=\"background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:14px 28px; text-align:center;\">\n              <p style=\"margin:0; font-size:12px; color:#94a3b8;\">\n                Automated Exam &amp; Quiz Generator &bull; Confidential Lecturer Package\n              </p>\n            </td>\n          </tr>\n\n        </table>\n      </td>\n    </tr>\n  </table>\n</body>\n</html>`;\n\nreturn [{ json: { summary_html: html, submissions: rows.length } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7216,
+        336
+      ],
+      "id": "12eaef7e-31c5-4251-9813-48a9838ec48b",
+      "name": "Build Results Summary"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://forms.googleapis.com/v1/forms/{{ $('Build Quiz Items').first().json.formId }}:setPublishSettings",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ publishSettings: { publishState: { isPublished: false, isAcceptingResponses: false } }, updateMask: '*' }) }}",
+        "options": {}
+      },
+      "id": "9899a065-e46f-47ed-8591-476146786308",
+      "name": "Forms - Keep Unpublished",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2960,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "EQG",
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -208,
+        976
+      ],
+      "id": "fc751918-5ab9-49b0-a6a7-8233365cf562",
+      "name": "Get New Quiz Gen Request",
+      "webhookId": "3eb57c39-a86b-4360-95c2-1c8f61f44ef6"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Normalize & Split PDFs": {
+      "main": [
+        [
+          {
+            "node": "Gemini - Transcribe PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Transcribe PDF": {
+      "main": [
+        [
+          {
+            "node": "Build Chunks & Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Chunks & Plan": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Batches": {
+      "main": [
+        [
+          {
+            "node": "Flatten Questions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compose Writer Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose Writer Input": {
+      "main": [
+        [
+          {
+            "node": "Writer Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Writer Model (Gemini Flash)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Writer Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Writer Output Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Writer Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Writer Agent": {
+      "main": [
+        [
+          {
+            "node": "Validate Questions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Questions": {
+      "main": [
+        [
+          {
+            "node": "Any to Review?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any to Review?": {
+      "main": [
+        [
+          {
+            "node": "Reviewer Agent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Decide",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reviewer Output Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Reviewer Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reviewer Agent": {
+      "main": [
+        [
+          {
+            "node": "Decide",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide": {
+      "main": [
+        [
+          {
+            "node": "Batch Done?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Done?": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Batches",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compose Writer Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flatten Questions": {
+      "main": [
+        [
+          {
+            "node": "Save to Question Bank",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save to Question Bank": {
+      "main": [
+        [
+          {
+            "node": "Build Form Body",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Form Body": {
+      "main": [
+        [
+          {
+            "node": "Forms - Create",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forms - Create": {
+      "main": [
+        [
+          {
+            "node": "Build Quiz Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Quiz Items": {
+      "main": [
+        [
+          {
+            "node": "Forms - Add Quiz Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forms - Add Quiz Items": {
+      "main": [
+        [
+          {
+            "node": "Forms - Keep Unpublished",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Answer Key": {
+      "main": [
+        [
+          {
+            "node": "PDF - Render Answer Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PDF - Render Answer Key": {
+      "main": [
+        [
+          {
+            "node": "Name PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Name PDF": {
+      "main": [
+        [
+          {
+            "node": "Email Lecturer - Draft Package",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Lecturer - Draft Package": {
+      "main": [
+        [
+          {
+            "node": "Prepare Run Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Run Log": {
+      "main": [
+        [
+          {
+            "node": "Log Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Run": {
+      "main": [
+        [
+          {
+            "node": "Wait for Lecturer Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Exam Window Still Open?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forms - Publish": {
+      "main": [
+        [
+          {
+            "node": "Prepare Published Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Published": {
+      "main": [
+        [
+          {
+            "node": "Email Lecturer - Published",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Form Response": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Split PDFs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Writer Agent",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Reviewer Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Reviewer Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Reviewer Agent",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Exam Window Still Open?": {
+      "main": [
+        [
+          {
+            "node": "Wait Until Exam Start",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email Lecturer - Window Passed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Until Exam Start": {
+      "main": [
+        [
+          {
+            "node": "Forms - Publish",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Published Log": {
+      "main": [
+        [
+          {
+            "node": "Mark Published",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Lecturer - Published": {
+      "main": [
+        [
+          {
+            "node": "Wait Until Exam End",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Until Exam End": {
+      "main": [
+        [
+          {
+            "node": "Forms - Close",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forms - Close": {
+      "main": [
+        [
+          {
+            "node": "Forms - Get Form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forms - Get Form": {
+      "main": [
+        [
+          {
+            "node": "Forms - Get Responses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forms - Get Responses": {
+      "main": [
+        [
+          {
+            "node": "Build Results Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Results Summary": {
+      "main": [
+        [
+          {
+            "node": "Email Lecturer - Quiz Closed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for Lecturer Approval": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forms - Keep Unpublished": {
+      "main": [
+        [
+          {
+            "node": "Build Answer Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get New Quiz Gen Request": {
+      "main": [
+        [
+          {
+            "node": "Parse Form Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "812e420b-c667-4500-b435-452520d35857",
+  "meta": {},
+  "nodeGroups": [],
+  "id": "e8ckZORNd6M79Le1",
+  "tags": []
+}

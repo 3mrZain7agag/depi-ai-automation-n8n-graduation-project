@@ -1,72 +1,77 @@
 # Exam & Quiz Generator for Educators
 
-> **DEPI - AI & Automation Capstone Project**  
-> **Domain:** Education &nbsp;
-> **Core platform:** n8n + Google Gemini + Google Workspace APIs
+> **DEPI – AI & Automation Capstone Project** · **Domain:** Education · **Core stack:** n8n + Google Gemini + Google Workspace APIs
 
-**Turn lecture PDFs into reviewed, ready-to-schedule quizzes - with lecturer approval built in.**
+**Project Team:** Ali Elgeishe · Ahmed Zidan · Omar Yasser · Zaid Maher · Amr Hagag · Mohamed Mahmoud
 
-[![Watch the project demo](https://img.shields.io/badge/▶%20Watch-Project%20Demo-0EA5A4?style=for-the-badge)](https://drive.google.com/file/d/1coLSz75sf6bKNtrdaV2MhuTZJXVGSPEO/view?usp=drive_link)
+**Turn lecture PDFs into reviewed, auto-graded quizzes, with lecturer approval built in.**
 
-| Resource            | Link                                                                                                           |
-| ------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Video demo          | [Watch on Google Drive](https://drive.google.com/file/d/1coLSz75sf6bKNtrdaV2MhuTZJXVGSPEO/view?usp=drive_link) |
-| Workflow repository | [GitHub repository](https://github.com/3mrZain7agag/depi-ai-automation-n8n-graduation-project)                 |
+## Demo
+
+<!--
+DEMO VIDEO (plays inline on GitHub):
+1. Click the pencil icon to edit this README on github.com.
+2. Drag the demo .mp4 into the editor. GitHub uploads it and inserts a link like
+   https://github.com/user-attachments/assets/xxxxxxxx
+3. Keep that link on its own line right here (delete these comment lines), then commit.
+-->
+
+If the video does not load, [watch it on Google Drive](https://drive.google.com/file/d/1coLSz75sf6bKNtrdaV2MhuTZJXVGSPEO/view?usp=drive_link).
+
+| Resource | Link |
+| --- | --- |
+| Technical documentation | [`docs/Project_Documentation.pdf`](docs/Project_Documentation.pdf) |
+| n8n workflow | [`workflow/exam-quiz-generator.json`](workflow/exam-quiz-generator.json) |
 
 ---
 
 ## Overview
 
-The **Exam & Quiz Generator for Educators** is an end-to-end, multi-agent automation system built with **n8n** and connected to a custom bilingual (**English / Arabic**) web portal called **EDU TOOLS**.
+The **Exam & Quiz Generator for Educators** is an end-to-end, multi-agent automation built with **n8n** and connected to a bilingual (English / Arabic) web portal called **EDU TOOLS**.
 
-A lecturer uploads one or more lecture PDFs and configures the exam from the portal. The system transcribes the documents with page markers, plans questions across the source material, and uses two specialized AI agents to draft and independently review each question. Deterministic validation adds a second layer of quality control. Approved questions are stored in a central question bank and assembled into an unpublished, auto-graded Google Forms quiz with a PDF answer key. After the lecturer approves the draft, the workflow publishes the quiz at the scheduled start time, closes it after the configured duration, and emails a results summary.
+A lecturer uploads one or more lecture PDFs and sets the exam options in the portal. The workflow transcribes the PDFs with page markers, plans the questions across the material, and uses a **Writer Agent** and an independent **Reviewer Agent** to draft and check every question. Code-based validation adds a second quality layer. The results go to a central question bank and into an unpublished, auto-graded Google Form with a PDF answer key. Once the lecturer approves, the workflow opens the quiz at the scheduled start, closes it after the chosen duration, and emails a results summary.
 
-The central design principle is **AI-assisted generation with evidence-based validation and human approval** - not one-shot question generation.
+The core idea is **AI-assisted generation + evidence-based validation + human approval**, not one-shot question generation.
 
 ## The problem
 
-Creating and administering a university assessment manually can require lecturers to:
-
-- Write balanced questions across a set of lecture materials.
-- Prepare answer keys and explanations.
-- Check that every answer is actually supported by the course material.
-- Build and configure an online quiz.
-- Open and close the assessment at the correct time.
-- Collect submissions and compile the results.
-
-A single AI prompt can also produce ambiguous questions, weak distractors, or answers that are not supported by the uploaded lecture.
+Building and running an exam by hand means writing balanced questions, preparing answer keys, checking that every answer is supported by the course material, setting up an online quiz, opening and closing it on time, and compiling the results. A single AI prompt does not fix this: it can produce ambiguous questions, weak distractors, or answers the lecture never supports.
 
 ## The solution
 
-The workflow combines:
+1. **Page-aware source processing:** PDFs are transcribed with page tags and split into one chunk per page.
+2. **Writer Agent:** creates structured questions using only the source text it is given.
+3. **Layer 1, deterministic validation:** schema, question-type rules, options, duplicates, and near-verbatim evidence quotes.
+4. **Layer 2, blind Reviewer Agent:** solves each question without seeing the Writer's answer.
+5. **Controlled rewrite loop:** rejected questions go back to the Writer with specific feedback, up to three attempts.
+6. **Lecturer approval:** the Google Form stays unpublished until the lecturer approves.
+7. **Automated exam lifecycle:** scheduled publish, automatic close, and results reporting.
 
-1. **Page-aware source processing** - uploaded PDFs are transcribed with page tags, then divided into question-generation chunks.
-2. **A Writer Agent** - creates structured questions using only the provided source text.
-3. **Deterministic validation** - checks schemas, question rules, options, duplicates, and exact source evidence.
-4. **A blind Reviewer Agent** - independently solves each question without seeing the Writer's answer.
-5. **A controlled rewrite loop** - rejected questions return to the Writer with specific feedback for up to three attempts.
-6. **Lecturer approval** - the Google Form remains unpublished until the lecturer explicitly approves it.
-7. **Automated exam lifecycle** - scheduled publication, automatic closing, and results reporting.
+## System overview
 
-## End-to-end workflow
+![n8n workflow overview](docs/images/shot-system-overview.jpg)
 
 ```mermaid
 flowchart TD
     A[EDU TOOLS bilingual portal] --> B[Webhook receives lecturer data and PDF files]
-    B --> C[Normalize PDFs and transcribe with Gemini]
-    C --> D[Build page-aware chunks and question plan]
+    B --> C[Validate input and transcribe PDFs with Gemini]
+    C --> D[Build page chunks and question plan]
     D --> E[Writer Agent creates structured questions]
     E --> F[Layer 1: deterministic code validation]
     F --> G[Layer 2: blind AI Reviewer]
     G --> H{Question passes?}
-    H -- No --> I[Return targeted feedback]
+    H -- No, attempts left --> I[Return targeted feedback]
     I --> E
     H -- Yes --> J[Save to Google Sheets QuestionBank]
-    J --> K[Create Google Forms quiz and PDF answer key]
-    K --> L[Keep quiz unpublished and email lecturer]
-    L --> M{Lecturer approves?}
-    M -- No --> N[Remain unpublished]
-    M -- Yes --> O[Wait until scheduled start]
+    H -- No, 3 attempts used --> X[Flag needs_human_review]
+    X --> J
+    J --> K[Create Google Form quiz and PDF answer key]
+    K --> L[Keep form unpublished and email lecturer]
+    L --> M{Lecturer decision}
+    M -- Keep as draft --> N[Remains unpublished]
+    M -- Approve --> W{Exam window still open?}
+    W -- No --> V[Email lecturer, nothing published]
+    W -- Yes --> O[Wait until scheduled start]
     O --> P[Publish quiz]
     P --> Q[Wait until end time and close quiz]
     Q --> R[Retrieve responses and build results summary]
@@ -75,121 +80,135 @@ flowchart TD
 
 ### Five workflow stages
 
-| Stage                            | What happens                                                                                                                                                               | Main result                               |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| **1. Intake & transcription**    | The portal submits lecturer details, exam parameters, ownership confirmation, and PDF uploads to the n8n webhook. Gemini transcribes each PDF with physical page markers.  | Page-tagged source text                   |
-| **2. Generation & review**       | The question plan distributes work across the source pages. Writer and Reviewer agents process questions in batches, with code validation and a maximum of three attempts. | Validated questions or flagged exceptions |
-| **3. Quiz package creation**     | Approved questions are saved to Google Sheets. Google Forms creates an auto-graded quiz, while PDFShift renders an answer key with explanations and source references.     | Unpublished Google Form + PDF answer key  |
-| **4. Draft delivery & approval** | The lecturer receives the editable form and answer key by email. The workflow pauses until an explicit approval decision is received.                                      | Human-approved exam package               |
-| **5. Scheduling & results**      | The quiz opens at the scheduled start, closes after the selected duration, and the lecturer receives a compiled results email.                                             | Timed assessment + results summary        |
+| Stage | What happens | Main result |
+| --- | --- | --- |
+| **1. Intake & transcription** | The portal posts lecturer details, exam parameters, ownership confirmation and PDFs to the n8n webhook. The workflow validates the input and Gemini transcribes each PDF with physical page markers. | Page-tagged source text |
+| **2. Generation & review** | A question plan spreads questions across the source pages. Writer and Reviewer agents work in batches of 5, with code validation and at most three attempts per question. | Validated questions or flagged exceptions |
+| **3. Quiz package creation** | All results (including flagged ones) are saved to Google Sheets. Google Forms builds an auto-graded quiz from the approved questions, and PDFShift renders an answer key with explanations and source references. | Unpublished Google Form + PDF answer key |
+| **4. Draft delivery & approval** | The lecturer gets the editable form, student link, answer key and an approval link by email. The workflow pauses until a decision (Approve / Keep as draft). | Human-approved exam package |
+| **5. Scheduling & results** | The quiz opens at the scheduled start, closes after the duration, and the lecturer receives a results email. | Timed assessment + results summary |
+
+## How it works, step by step
+
+| # | Step | Screenshot |
+| --- | --- | --- |
+| 1 | Lecturer fills the portal form (PDFs, question count, difficulty mix, start time, duration, ownership confirmation) | ![Step 1](docs/images/shot-step-1.jpg) |
+| 2 | n8n execution starts when the webhook receives the submission | ![Step 2](docs/images/shot-step-2.jpg) |
+| 3 | PDF transcription and question plan (difficulty × type × source pages) | ![Step 3](docs/images/shot-step-3.jpg) |
+| 4 | Writer / Reviewer / Decide loop validates and refines questions | ![Step 4](docs/images/shot-step-4.jpg) |
+| 5 | Question Bank saved in Google Sheets | ![Step 5](docs/images/shot-step-5.jpg) |
+| 6 | Draft Google Form quiz created (unpublished, auto-graded, explanation shown as feedback) | ![Step 6](docs/images/shot-step-6.jpg) |
+| 7 | Email to the lecturer with the PDF answer key and approval link | ![Step 7](docs/images/shot-step-7.jpg) |
+| 8 | Lecturer approval form (Approve / Keep as draft) | ![Step 8](docs/images/shot-step-8.jpg) |
+| 9 | Quiz published at the scheduled start time + reminder email | ![Step 9](docs/images/shot-step-9.jpg) |
+| 10 | Results summary emailed after the exam window closes | ![Step 10](docs/images/shot-step-10.jpg) |
 
 ## Question generation options
 
-The intake configuration supports:
-
-- **Question count:** 1-50 questions.
-- **Question types:** Multiple choice, True / False, Multiple select, and Short answer.
-- **Difficulty:** Easy, Medium, and Hard. The selected percentages must total 100%.
-- **Exam timing:** Start date/time and duration in minutes. The workflow calculates the closing time from the start time plus the duration, using Cairo time.
-- **Lecturer ownership confirmation:** Required before the uploaded material is processed.
-
-The exported workflow defaults to a 30% Easy / 50% Medium / 20% Hard mix when no mix is supplied. The default number of questions is 20. For generated Google Forms, the workflow assigns 1 point to Easy, 2 to Medium, and 3 to Hard questions.
+- **Question count:** 1–50 (default 20).
+- **Question types:** Multiple choice, True / False, Multiple select, Short answer.
+- **Difficulty mix:** Easy / Medium / Hard percentages must total 100%. Default when none is supplied: 30 / 50 / 20.
+- **Exam timing:** start date/time and duration in minutes. Closing time = start + duration, in Cairo time (`Africa/Cairo`).
+- **Ownership confirmation:** required before any material is processed.
+- **Scoring in the generated form:** Easy = 1 point, Medium = 2, Hard = 3. Three required identity fields (Student Name, Student Email, Academic ID) are added before the questions.
 
 ## Quality assurance and academic integrity
 
-### Layer 1 - deterministic validation
+### Layer 1: deterministic validation
 
-The code validation stage checks, among other rules:
-
-- Required question fields and structured output.
-- Question-type-specific option and answer-index rules.
-- Non-empty, unique options and prohibited "all / none of the above" options.
-- Evidence quotes that appear in the provided source pages.
+- Required fields and structured output.
+- Question-type rules for options and answer indexes.
+- Non-empty, unique options; no "all / none of the above".
+- **Evidence quote check:** the quote is normalized and must match the cited page (or the adjacent context page) with at least 80% overlap of 4-word sequences (near-verbatim). The source page is corrected automatically if the quote sits on the other context page.
 - Duplicate or highly similar questions in the same quiz.
 
-### Layer 2 - independent blind review
+### Layer 2: independent blind review
 
-The Reviewer Agent solves each question independently, without seeing the Writer's selected answer. It then checks whether:
+The Reviewer Agent solves each question without seeing the Writer's answer, then checks that:
 
-- Its independently selected answer matches the Writer's answer.
-- The cited evidence supports the answer.
-- The question has one clear interpretation.
-- Distractors are plausible and the question is answerable from the source.
-- The difficulty label is reasonable.
+- its answer matches the Writer's (compared in code for choice questions; short-answer questions rely on the Reviewer's verdict),
+- the cited evidence supports the answer,
+- the question has one clear reading,
+- distractors are plausible and the question is answerable from the source,
+- the claimed difficulty is reasonable (a difficulty mismatch alone does not fail a question).
 
 ### Retry and human-review policy
 
-A rejected question is returned to the Writer with targeted feedback. The workflow allows up to **three attempts**. If a question still fails, it is flagged as `needs_human_review` and excluded from the student-facing form rather than being silently accepted.
+A rejected question returns to the Writer with targeted feedback, up to **three attempts**. If it still fails, it is flagged `needs_human_review`: it is saved in the Question Bank, listed in a separate warning section of the answer key, and **not** added to the student-facing form.
 
-### Built-in guardrails
+### Guardrails
 
-- The lecturer must confirm ownership rights for the uploaded lecture material.
-- The Writer and Reviewer are instructed to use only supplied lecture text; no web-search tools are provided to them.
-- The generated Google Form is kept unpublished until lecturer approval.
-- If automated publishing through the Forms API fails, the lecturer can publish manually from the form editor link.
+- The lecturer must confirm ownership of the uploaded material, and the workflow rejects submissions without it.
+- The Writer and Reviewer are instructed to use only the supplied lecture text, and neither agent has web-search or other tools.
+- The Google Form stays unpublished until the lecturer approves; "Keep as draft" leaves it unpublished.
+- If approval arrives after the exam window has ended, nothing is published and the lecturer is notified.
+- If publishing through the Forms API fails, the lecturer can publish manually from the form editor link in the draft email.
 
-## Data and generated outputs
+## Data and outputs
 
-The workflow maintains two Google Sheets tabs:
+| Sheet tab | Purpose |
+| --- | --- |
+| `QuestionBank` | Question text, options, correct answer, accepted short answers, explanation, topic, difficulty, type, source file/page, evidence quote, review status, attempts, review notes, lecturer name and email. |
+| `Runs` | One row per execution: requested vs. accepted questions, items needing review, rewritten items, form ID and edit URL, lecturer details, status (`pending_approval`, `published`). |
 
-| Sheet tab      | Purpose                                                                                                                                                                                        |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `QuestionBank` | Stores question text, options, correct answer, accepted short answers, explanation, topic, difficulty, type, source file/page, evidence quote, review status, attempts, and lecturer metadata. |
-| `Runs`         | Tracks each execution, requested and accepted question counts, items needing human review, rewritten items, form details, lecturer information, and run status.                                |
-
-Each completed run can produce:
-
-- An editable Google Forms quiz with automatic grading.
-- A PDF answer key with explanations and source citations.
-- A structured QuestionBank record for each generated item.
-- A run log for operational traceability.
-- A lecturer email containing the published status and, after closure, a student results summary with submission count, average, highest and lowest scores, and student-level results.
+Each run can produce an auto-graded Google Form, a PDF answer key with explanations and citations, one QuestionBank row per question, a run log entry, and lecturer emails (draft package, published reminder, and a results summary with submission count, average, highest and lowest scores, per-student results, and a flag for duplicate Academic IDs).
 
 ## Technology stack
 
-| Area                      | Technology / service                                                                  |
-| ------------------------- | ------------------------------------------------------------------------------------- |
-| Workflow automation       | **n8n** (Webhook, Code, IF, Wait, Split in Batches, LangChain Agent nodes)            |
-| AI processing             | **Google Gemini API** with structured output parsing and model fallback configuration |
-| Agent architecture        | Writer Agent + independent Reviewer Agent                                             |
-| Source intake             | Bilingual EDU TOOLS web portal + n8n Webhook                                          |
-| Question bank and logs    | Google Sheets API                                                                     |
-| Quiz creation and grading | Google Forms API                                                                      |
-| Notifications and reports | Gmail API                                                                             |
-| PDF generation            | PDFShift API                                                                          |
+| Area | Technology / service |
+| --- | --- |
+| Workflow automation | **n8n** (Webhook, Code, IF, Wait, Split in Batches, LangChain Agent nodes) |
+| Hosting | n8n hosted on **Microsoft Azure** so approval waits and scheduled open/close run unattended |
+| AI | **Google Gemini API** with structured output parsing and fallback models |
+| Models | Transcription: `gemini-3.5-flash-lite` · Writer: `gemini-3.5-flash` (fallback `gemini-3.6-flash`) · Reviewer: `gemini-3.5-flash-lite` (fallback `gemini-3.7-flash`) |
+| Intake | Bilingual EDU TOOLS web portal + n8n Webhook |
+| Question bank & logs | Google Sheets API |
+| Quiz creation & grading | Google Forms API |
+| Notifications | Gmail API |
+| PDF generation | PDFShift API |
 
-> The specific frontend framework and hosting platform for EDU TOOLS are not specified in the supplied project documentation, so they are intentionally not listed here.
+## Repository structure
 
-## Setup overview
+```
+.
+├── README.md
+├── workflow/
+│   └── exam-quiz-generator.json     # n8n workflow export (sanitized)
+└── docs/
+    ├── Project_Documentation.pdf    # full technical documentation
+    └── images/                      # workflow and step screenshots
+```
 
-Use the n8n workflow JSON supplied with the project files to configure your own environment:
+## Setup
 
-1. Import the supplied workflow JSON into your n8n instance.
-2. Create credentials for Google Gemini, Google Sheets, Gmail, Google Forms OAuth2, and PDFShift.
-3. Enable the required Google APIs and scopes for Forms content and response retrieval, Sheets access, and Gmail delivery.
-4. Create a Google spreadsheet with tabs named `QuestionBank` and `Runs`, using the columns expected by the workflow.
-5. Connect the EDU TOOLS portal to the workflow's production webhook and ensure the form fields and PDF binary uploads match the parser's expected inputs.
-6. Confirm the configured Gemini models are available to your API project, then test a complete run with sample lecture material.
-7. Verify the draft form and answer key, approve the run, and test the scheduled publish / close lifecycle before using it with a live class.
+1. In n8n, import `workflow/exam-quiz-generator.json` (**Workflows → Import from file**).
+2. Create credentials for Google Gemini, Google Sheets, Gmail, Google OAuth2 (Forms API + Drive API enabled; scopes `forms.body` and `forms.responses.readonly`), and PDFShift (HTTP Basic Auth: user `api`, password = your PDFShift API key), then select them on the matching nodes.
+3. Create a Google Sheet with tabs `QuestionBank` and `Runs`, then replace `YOUR_SPREADSHEET_ID` in the three Google Sheets nodes (`Save to Question Bank`, `Log Run`, `Mark Published`).
+   - `QuestionBank` header row: `row_key, run_id, q_id, lecture, topic, difficulty, type, question, options, correct, accepted_answers, explanation, source_file, source_page, evidence_quote, review_status, attempts, review_notes, lecturer, lecturer_email, created_at`
+   - `Runs` header row: `run_id, lecture, lecturer, lecturer_email, requested, in_form, needs_human, rewritten, form_id, form_edit_url, status, created_at`
+4. Point the EDU TOOLS portal at the production webhook (`POST <your-n8n-host>/webhook/EQG`, multipart/form-data, PDFs as binary files). Expected fields: Lecturer Name, Lecturer Email, Course Name, Exam Title, Number of Questions, Difficulty Mix (e.g. `Easy 50% / Medium 30% / Hard 20%`), Question Types, Exam Start Date & Time, Exam Duration, Ownership Confirmation.
+5. Start times are safest in ISO format (e.g. `2026-12-06T14:00`). Other formats are read using `DATE_ORDER` (`MDY` or `DMY`) in the `Normalize & Split PDFs` node.
+6. Confirm the configured Gemini models are available to your API project, then run a full test with sample lecture material and approve the draft before using it with a live class.
 
-**Important:** n8n credential references in an exported workflow do not carry usable API secrets. Recreate and select your own credentials after importing. Never commit API keys, OAuth tokens, private webhook URLs, student records, or lecturer data to GitHub.
+> n8n exports do not carry API secrets. Never commit API keys, OAuth tokens, private webhook URLs, student records, or lecturer data to this repository.
 
-## Project success criteria
+## Known limitations
 
-The supplied project documentation defines the following acceptance target:
+- Writer and Reviewer both use Gemini models, so their errors can be correlated; a Reviewer from another provider would reduce this.
+- The approval wait has no timeout; if the lecturer never responds, the run stays waiting.
+- The webhook has no authentication of its own; access control relies on the EDU TOOLS portal and keeping the webhook URL private.
+- Free-tier Gemini token limits and PDFShift's 50 free credits limit lecture size and the number of answer keys.
 
-- Generate a 20-question quiz from one lecture.
-- Achieve at least **95% question accuracy**.
-- Maintain **100% verbatim source-page traceability**.
-- Complete the exam scheduling and results-reporting lifecycle automatically.
+## Success criteria
 
-These are the project's stated success criteria, not independently measured benchmark results in this README.
+The project documentation defines this acceptance target:
 
-## Project resources
+- Generate a 20-question quiz from one lecture with at most 1 flawed question (≥ 95% accuracy).
+- Every quiz question carries a cited source file, page and near-verbatim evidence quote.
+- Run exam scheduling and results reporting automatically.
 
-- **GitHub:** [depi-ai-automation-n8n-graduation-project](https://github.com/3mrZain7agag/depi-ai-automation-n8n-graduation-project)
-- **Demo video:** [Watch the walkthrough on Google Drive](https://drive.google.com/file/d/1coLSz75sf6bKNtrdaV2MhuTZJXVGSPEO/view?usp=drive_link)
+These are the stated targets, not independently measured benchmark results.
 
 ---
 
-**Developed as an AI & Automation capstone project for the DEPI.**
+Developed as an AI & Automation capstone project for DEPI (Digital Egypt Pioneers Initiative).
