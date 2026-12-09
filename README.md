@@ -8,13 +8,7 @@
 
 ## Demo
 
-<!--
-DEMO VIDEO (plays inline on GitHub):
-1. Click the pencil icon to edit this README on github.com.
-2. Drag the demo .mp4 into the editor. GitHub uploads it and inserts a link like
-   https://github.com/user-attachments/assets/xxxxxxxx
-3. Keep that link on its own line right here (delete these comment lines), then commit.
--->
+https://github.com/user-attachments/assets/d7041c8a-4a3b-4dd5-947a-303b1dc304d0
 
 If the video does not load, [watch it on Google Drive](https://drive.google.com/file/d/1coLSz75sf6bKNtrdaV2MhuTZJXVGSPEO/view?usp=drive_link).
 
